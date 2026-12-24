@@ -5,6 +5,12 @@ voluptuous-openapi
 # Requires Python >=3.14.2 (HA 2026.7+). Latest CI resolves this to HA 2026.10+.
 # The pytest workflow also runs a min-HA matrix leg via requirements_test_min.txt.
 pytest-homeassistant-custom-component>=0.13.317
+# Match HA 2026.10.x package_constraints (current PHACC resolves to 2026.10.4).
+# home-assistant-bluetooth only requires habluetooth>=4.0; without this pin
+# pip resolves habluetooth 10+ which dropped habluetooth.util.recover_adapter
+# (PHACC mock_bluetooth_adapters still patches that symbol). Bump with the HA
+# version PHACC pulls (2026.12.x uses 7.2.1).
+habluetooth==7.1.2
 # Component transitive requirements so CI can import platforms without
 # waiting on on-demand installs.
 # tts → ffmpeg (pulled in via voice_const / ATTR_VOICE at import time)

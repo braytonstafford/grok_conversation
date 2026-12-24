@@ -6,6 +6,10 @@ openai==2.21.0
 voluptuous-openapi
 pytest-homeassistant-custom-component==0.13.344
 # Keep extras aligned with HA 2026.7 package_constraints where pinned.
+# home-assistant-bluetooth only requires habluetooth>=4.0; without this pin
+# pip resolves habluetooth 10+ which dropped habluetooth.util.recover_adapter
+# (PHACC mock_bluetooth_adapters still patches that symbol).
+habluetooth==6.25.1
 ha-ffmpeg==3.2.2
 hassil==3.8.0
 home-assistant-intents==2026.6.24
