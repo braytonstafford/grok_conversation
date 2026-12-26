@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, AsyncIterable, Callable
+from dataclasses import dataclass, field
+import inspect
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal
 
 import openai
@@ -27,7 +30,11 @@ except ImportError:  # pragma: no cover - HA < 2026.8 may lack probatio
 # HA 2026.10+; absent on 2026.7–2026.9 — fall back to plain dict tool results.
 ToolResult = getattr(llm, "ToolResult", None)
 
-from .api_helpers import async_chat_completion, extract_usage
+from .api_helpers import (
+    async_chat_completion,
+    async_chat_completion_stream,
+    extract_usage,
+)
 from .const import (
     CONF_BUDGET_WARN_USD,
     CONF_CHAT_MODEL,
@@ -54,6 +61,165 @@ from .usage import UsageTracker
 
 # Max number of back and forth with the LLM to generate a response
 MAX_TOOL_ITERATIONS = 10
+
+
+@dataclass
+class ChatCompletionStreamState:
+    """Mutable result collected while consuming a Chat Completions stream."""
+
+    finish_reason: str | None = None
+    usage: Any = None
+    # Raw OpenAI-style tool calls (id / function.name / function.arguments)
+    # captured for working_messages when convert_content_to_param would
+    # re-serialize ToolInput args (parse-error paths need the original JSON).
+    raw_tool_calls: list[Any] = field(default_factory=list)
+
+
+def _delta_attr(obj: Any, *names: str) -> Any:
+    """Read an attribute or mapping key from an SDK object / dict / mock."""
+    for name in names:
+        if obj is None:
+            return None
+        if isinstance(obj, dict):
+            if name in obj:
+                return obj[name]
+            continue
+        val = getattr(obj, name, None)
+        if val is not None:
+            return val
+    return None
+
+
+async def _async_close_stream(stream: Any) -> None:
+    """Close a Chat Completions stream if the object exposes ``close()``.
+
+    The OpenAI SDK's ``AsyncStream`` only auto-closes when the body is read
+    to completion; mid-stream errors and early cancel leave the HTTP
+    connection open until GC unless we close explicitly. Mock/async-gen
+    streams without ``close`` are a no-op.
+    """
+    close = getattr(stream, "close", None)
+    if close is None or not callable(close):
+        return
+    result = close()
+    if inspect.isawaitable(result):
+        await result
+
+
+async def transform_chat_completion_stream(
+    stream: AsyncIterable[Any],
+    *,
+    parse_tool_calls: Callable[
+        [Any], tuple[list[llm.ToolInput], dict[str, dict[str, Any]]]
+    ],
+    state: ChatCompletionStreamState,
+) -> AsyncGenerator[
+    conversation.AssistantContentDeltaDict
+    | dict[str, Any]
+]:
+    """Transform Chat Completions chunks into HA chat-log deltas.
+
+    Content tokens are yielded as they arrive. Tool-call argument fragments
+    are accumulated until the stream ends, then emitted as complete
+    ``ToolInput`` values (matching core openai_conversation / ollama).
+
+    Malformed tool-argument JSON is marked ``external=True`` so HA does not
+    execute the tool; a synthetic ``tool_result`` delta carries the parse
+    error back to the model (same behavior as the non-streaming path).
+    """
+    role_sent = False
+    # index → {id, name, arguments}
+    pending: dict[int, dict[str, str]] = {}
+
+    async for chunk in stream:
+        usage = _delta_attr(chunk, "usage")
+        if usage is not None:
+            state.usage = usage
+
+        choices = _delta_attr(chunk, "choices") or ()
+        if not choices:
+            continue
+
+        choice = choices[0]
+        finish = _delta_attr(choice, "finish_reason")
+        if finish:
+            state.finish_reason = finish
+
+        delta = _delta_attr(choice, "delta")
+        if delta is None:
+            continue
+
+        if not role_sent:
+            yield {"role": "assistant"}
+            role_sent = True
+
+        content = _delta_attr(delta, "content")
+        if content:
+            yield {"content": content}
+
+        tool_deltas = _delta_attr(delta, "tool_calls") or ()
+        for tc_delta in tool_deltas:
+            idx_raw = _delta_attr(tc_delta, "index")
+            idx = int(idx_raw) if idx_raw is not None else len(pending)
+            entry = pending.setdefault(
+                idx, {"id": "", "name": "", "arguments": ""}
+            )
+            tc_id = _delta_attr(tc_delta, "id")
+            if tc_id:
+                entry["id"] = str(tc_id)
+            fn = _delta_attr(tc_delta, "function")
+            if fn is not None:
+                name = _delta_attr(fn, "name")
+                if name:
+                    entry["name"] = str(name)
+                args_part = _delta_attr(fn, "arguments")
+                if args_part:
+                    entry["arguments"] += str(args_part)
+
+    if not pending:
+        return
+
+    raw_calls: list[Any] = []
+    for idx in sorted(pending):
+        entry = pending[idx]
+        call_id = entry["id"] or f"call_{idx}"
+        raw_calls.append(
+            SimpleNamespace(
+                id=call_id,
+                type="function",
+                function=SimpleNamespace(
+                    name=entry["name"] or "",
+                    arguments=entry["arguments"] or "{}",
+                ),
+            )
+        )
+    state.raw_tool_calls = raw_calls
+
+    ha_calls, parse_errors = parse_tool_calls(raw_calls)
+    for call in ha_calls:
+        if call.id in parse_errors:
+            call.external = True
+    if ha_calls:
+        yield {"tool_calls": ha_calls}
+
+    for call_id, payload in parse_errors.items():
+        call = next((c for c in ha_calls if c.id == call_id), None)
+        tool_name = call.tool_name if call is not None else "unknown"
+        if ToolResult is not None:
+            yield {
+                "role": "tool_result",
+                "tool_call_id": call_id,
+                "tool_name": tool_name,
+                "result": ToolResult(data=payload, error=True),
+            }
+        else:
+            # HA 2026.7–2026.9: tool_result key with a plain dict.
+            yield {
+                "role": "tool_result",
+                "tool_call_id": call_id,
+                "tool_name": tool_name,
+                "tool_result": payload,
+            }
 
 
 def _strip_json_from_response(response: str) -> str:
@@ -805,6 +971,103 @@ class GrokBaseLLMEntity(Entity):
             ) from last_error
         raise HomeAssistantError(f"Error talking to xAI: {last_error}") from last_error
 
+    async def _async_tool_loop_stream(
+        self,
+        *,
+        chat_log: conversation.ChatLog,
+        working_messages: list[dict[str, Any]] | None,
+        client: Any,
+        agent_id: str,
+        service: str,
+        model: str,
+        default_max_tokens: int,
+        options: dict[str, Any],
+        completion_kwargs: dict[str, Any],
+    ) -> None:
+        """One streaming Chat Completions turn into the HA delta chat log."""
+        try:
+            stream = await async_chat_completion_stream(client, **completion_kwargs)
+        except openai.OpenAIError:
+            raise
+
+        state = ChatCompletionStreamState()
+        contents: list[Any] = []
+        try:
+            async for content in chat_log.async_add_delta_content_stream(
+                agent_id,
+                transform_chat_completion_stream(
+                    stream,
+                    parse_tool_calls=self._openai_tool_calls_to_ha,
+                    state=state,
+                ),
+            ):
+                contents.append(content)
+        finally:
+            # OpenAI AsyncStream only auto-closes when the body is read to
+            # completion; mid-stream errors / early cancel must close explicitly.
+            await _async_close_stream(stream)
+
+        if working_messages is not None:
+            for content in contents:
+                if (
+                    isinstance(content, conversation.AssistantContent)
+                    and content.tool_calls
+                    and state.raw_tool_calls
+                ):
+                    # Prefer original argument strings from the stream so
+                    # parse-error payloads keep the raw JSON the model sent.
+                    working_messages.append(
+                        {
+                            "role": "assistant",
+                            "content": content.content,
+                            "tool_calls": [
+                                {
+                                    "id": tc.id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": tc.function.name,
+                                        "arguments": tc.function.arguments,
+                                    },
+                                }
+                                for tc in state.raw_tool_calls
+                            ],
+                        }
+                    )
+                    continue
+                working_messages.extend(convert_content_to_param(content))
+
+        usage_holder = SimpleNamespace(usage=state.usage) if state.usage else None
+        p_tok, c_tok, cached_tok = (
+            extract_usage(usage_holder) if usage_holder is not None else (0, 0, 0)
+        )
+        if state.usage is not None:
+            prompt = getattr(state.usage, "prompt_tokens", None)
+            completion = getattr(state.usage, "completion_tokens", None)
+            if prompt is None and isinstance(state.usage, dict):
+                prompt = state.usage.get("prompt_tokens")
+            if completion is None and isinstance(state.usage, dict):
+                completion = state.usage.get("completion_tokens")
+            chat_log.async_trace(
+                {
+                    "stats": {
+                        "input_tokens": int(prompt or 0),
+                        "output_tokens": int(completion or 0),
+                    }
+                }
+            )
+        await self._record_usage(
+            model,
+            p_tok,
+            c_tok,
+            service=service,
+            cached_tokens=cached_tok,
+        )
+
+        if state.finish_reason == "length":
+            raise TokenLengthExceededError(
+                options.get(CONF_MAX_TOKENS, default_max_tokens)
+            )
+
     async def _async_tool_loop(
         self,
         *,
@@ -881,25 +1144,51 @@ class GrokBaseLLMEntity(Entity):
                 use_tools = tools
             use_response_format = response_format
 
-            try:
-                result = await async_chat_completion(
-                    client,
+            completion_kwargs: dict[str, Any] = {
+                "model": model,
+                "messages": request_messages,
+                "max_tokens": options.get(CONF_MAX_TOKENS, default_max_tokens),
+                "top_p": options.get(CONF_TOP_P, RECOMMENDED_TOP_P),
+                "temperature": options.get(
+                    CONF_TEMPERATURE, RECOMMENDED_TEMPERATURE
+                ),
+                "tools": use_tools,
+                "tool_choice": "auto" if use_tools else None,
+                # Unset / missing => omit (provider default). Only an
+                # explicit stored Low/Medium/High is sent (#42 / #44).
+                "reasoning_effort": options.get(CONF_REASONING_EFFORT),
+                "user": chat_log.conversation_id,
+                "prompt_cache_key": chat_log.conversation_id,
+                "response_format": use_response_format,
+            }
+
+            # Assist streaming: conversation entity sets supports_streaming;
+            # AI Task / services keep the non-streaming path. Guard the HA
+            # API so older cores without delta streaming still work.
+            use_stream = (
+                service == "conversation"
+                and bool(getattr(self, "supports_streaming", False))
+                and hasattr(chat_log, "async_add_delta_content_stream")
+            )
+
+            if use_stream:
+                await self._async_tool_loop_stream(
+                    chat_log=chat_log,
+                    working_messages=working_messages,
+                    client=client,
+                    agent_id=agent_id,
+                    service=service,
                     model=model,
-                    messages=request_messages,
-                    max_tokens=options.get(CONF_MAX_TOKENS, default_max_tokens),
-                    top_p=options.get(CONF_TOP_P, RECOMMENDED_TOP_P),
-                    temperature=options.get(
-                        CONF_TEMPERATURE, RECOMMENDED_TEMPERATURE
-                    ),
-                    tools=use_tools,
-                    tool_choice="auto" if use_tools else None,
-                    # Unset / missing => omit (provider default). Only an
-                    # explicit stored Low/Medium/High is sent (#42 / #44).
-                    reasoning_effort=options.get(CONF_REASONING_EFFORT),
-                    user=chat_log.conversation_id,
-                    prompt_cache_key=chat_log.conversation_id,
-                    response_format=use_response_format,
+                    default_max_tokens=default_max_tokens,
+                    options=options,
+                    completion_kwargs=completion_kwargs,
                 )
+                if not chat_log.unresponded_tool_results:
+                    break
+                continue
+
+            try:
+                result = await async_chat_completion(client, **completion_kwargs)
             except openai.OpenAIError:
                 raise
 
@@ -958,14 +1247,14 @@ class GrokBaseLLMEntity(Entity):
                     assistant_content,
                     tool_call_tasks=tool_call_tasks,
                 ):
-                    result = getattr(tool_response, "result", None)
-                    if result is None:
-                        result = getattr(tool_response, "tool_result", None)
+                    tool_result = getattr(tool_response, "result", None)
+                    if tool_result is None:
+                        tool_result = getattr(tool_response, "tool_result", None)
                     tool_messages.append(
                         {
                             "role": "tool",
                             "tool_call_id": tool_response.tool_call_id,
-                            "content": _tool_result_payload(result),
+                            "content": _tool_result_payload(tool_result),
                         }
                     )
 
