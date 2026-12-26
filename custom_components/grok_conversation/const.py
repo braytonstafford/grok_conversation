@@ -28,6 +28,8 @@ CONF_LIVE_SEARCH = "live_search"
 # - presearch: Responses search pass, then Chat Completions tool loop (legacy #26)
 # - inline: web_search / x_search alongside HA function tools in one Responses loop
 CONF_LIVE_SEARCH_STRATEGY = "live_search_strategy"
+# Opt-in xAI Responses server tool ``code_interpreter`` (docs.grok.com Tools).
+CONF_CODE_INTERPRETER = "code_interpreter"
 CONF_SHOW_CITATIONS = "show_citations"
 CONF_SEND_USER_NAME = "send_user_name"
 CONF_LOCATION_CONTEXT = "location_context"
@@ -165,6 +167,7 @@ CONVERSATION_OPTION_KEYS = frozenset(
         CONF_VISION_MODEL,
         CONF_LIVE_SEARCH,
         CONF_LIVE_SEARCH_STRATEGY,
+        CONF_CODE_INTERPRETER,
         CONF_SHOW_CITATIONS,
         CONF_SEND_USER_NAME,
         CONF_INTERACTION_MODE,
@@ -195,6 +198,7 @@ RECOMMENDED_TOP_P = 1.0
 RECOMMENDED_LIVE_SEARCH = "off"
 # Missing / unknown strategy → presearch (backward compatible with #26 two-pass).
 RECOMMENDED_LIVE_SEARCH_STRATEGY = "presearch"
+RECOMMENDED_CODE_INTERPRETER = False
 RECOMMENDED_SHOW_CITATIONS = True
 RECOMMENDED_SEND_USER_NAME = True
 RECOMMENDED_LOCATION_CONTEXT = ""
@@ -342,6 +346,10 @@ INTERACTION_MODE_OPTIONS = [MODE_TOOLS, MODE_PIPELINE, MODE_CHAT_ONLY]
 # Rough default USD pricing per 1M tokens (overridden if API exposes pricing)
 DEFAULT_INPUT_PRICE_PER_M = 3.0
 DEFAULT_OUTPUT_PRICE_PER_M = 15.0
+# xAI bills code execution at $5 / 1,000 successful calls (docs.grok.com Tools).
+CODE_INTERPRETER_USD_PER_CALL = 0.005
+# usage.cost_in_usd_ticks → USD (live-verified scale: ticks / 1e10).
+COST_USD_TICKS_PER_DOLLAR = 10_000_000_000
 
 # Custom system prompt to improve tool usage
 GROK_SYSTEM_PROMPT = """

@@ -14,12 +14,14 @@ import openai
 from homeassistant.exceptions import HomeAssistantError
 
 from .const import (
+    CODE_INTERPRETER_USD_PER_CALL,
     CONF_SEARCH_ALLOWED_DOMAINS,
     CONF_SEARCH_ALLOWED_X_HANDLES,
     CONF_SEARCH_EXCLUDED_DOMAINS,
     CONF_SEARCH_EXCLUDED_X_HANDLES,
     CONF_SEARCH_FROM_DATE,
     CONF_SEARCH_TO_DATE,
+    COST_USD_TICKS_PER_DOLLAR,
     DOCUMENT_ATTACHMENT_EXTENSIONS,
     DOCUMENT_ATTACHMENT_MIME_TYPES,
     DOCUMENT_MAX_BYTES,
@@ -40,6 +42,12 @@ from .const import (
     SEARCH_DOMAIN_FILTER_MAX,
     SEARCH_X_HANDLE_FILTER_MAX,
 )
+
+# Responses API include value for code_interpreter stdout/stderr (docs.grok.com).
+CODE_INTERPRETER_INCLUDE_OUTPUTS = "code_interpreter_call.outputs"
+CODE_INTERPRETER_TOOL_TYPE = "code_interpreter"
+CODE_INTERPRETER_CALL_TYPE = "code_interpreter_call"
+SERVER_SIDE_TOOL_CODE_EXECUTION = "SERVER_SIDE_TOOL_CODE_EXECUTION"
 
 _LIST_SPLIT_RE = re.compile(r"[\s,;\n]+")
 # Bare domain: labels of alnum/hyphen, at least one dot (e.g. docs.x.ai).
@@ -637,6 +645,13 @@ def responses_output_item_to_input(item: Any) -> dict[str, Any] | None:
         val = getattr(item, attr, None)
         if val is not None:
             payload[attr] = val
+    # code / outputs are code_interpreter_call-specific; keep other server
+    # tool replay payloads unchanged for id-less turns.
+    if item_type == CODE_INTERPRETER_CALL_TYPE:
+        for attr in ("code", "outputs"):
+            val = getattr(item, attr, None)
+            if val is not None:
+                payload[attr] = val
     return payload if len(payload) > 1 else {"type": item_type}
 
 
@@ -703,6 +718,11 @@ def build_live_search_tools(
             x_tool["to_date"] = to_date
         tools.append(x_tool)
     return tools
+
+
+def code_interpreter_tool() -> dict[str, str]:
+    """Return the documented Responses API code_interpreter server tool."""
+    return {"type": CODE_INTERPRETER_TOOL_TYPE}
 
 
 def apply_prompt_cache_key(args: dict[str, Any], prompt_cache_key: str | None) -> None:
@@ -847,6 +867,151 @@ def extract_usage(response: Any) -> tuple[int, int, int]:
     if completion is None:
         completion = getattr(usage, "output_tokens", 0) or 0
     return int(prompt or 0), int(completion or 0), extract_cached_tokens(response)
+
+
+def _usage_mapping(response: Any) -> Any:
+    """Return the usage object/dict from a Responses or Chat payload."""
+    return getattr(response, "usage", None)
+
+
+def extract_server_side_tool_usage(response: Any) -> dict[str, int]:
+    """Return successful server-side tool counts (billing categories).
+
+    Prefers ``response.server_side_tool_usage`` (xAI SDK), then
+    ``usage.server_side_tool_usage`` / ``usage.server_side_tool_usage_details``.
+    """
+    candidates: list[Any] = [
+        getattr(response, "server_side_tool_usage", None),
+    ]
+    usage = _usage_mapping(response)
+    if usage is not None:
+        for attr in (
+            "server_side_tool_usage",
+            "server_side_tool_usage_details",
+        ):
+            candidates.append(getattr(usage, attr, None))
+            if isinstance(usage, dict):
+                candidates.append(usage.get(attr))
+    for raw in candidates:
+        if not isinstance(raw, dict) or not raw:
+            continue
+        out: dict[str, int] = {}
+        for key, value in raw.items():
+            try:
+                out[str(key)] = int(value or 0)
+            except (TypeError, ValueError):
+                continue
+        if out:
+            return out
+    return {}
+
+
+def extract_code_execution_call_count(response: Any) -> int:
+    """Count successful code-execution server tool calls for billing."""
+    usage_map = extract_server_side_tool_usage(response)
+    for key in (
+        SERVER_SIDE_TOOL_CODE_EXECUTION,
+        "code_execution",
+        "code_interpreter",
+        "code_interpreter_calls",
+    ):
+        if key in usage_map:
+            return max(int(usage_map[key]), 0)
+    # Fall back: xAI bills successful calls only — count completed items.
+    count = 0
+    for item in getattr(response, "output", None) or []:
+        if isinstance(item, dict):
+            item_type = item.get("type")
+            status = item.get("status")
+        else:
+            item_type = getattr(item, "type", None)
+            status = getattr(item, "status", None)
+        if item_type == CODE_INTERPRETER_CALL_TYPE and status == "completed":
+            count += 1
+    return count
+
+
+def extract_usage_cost_usd(response: Any) -> float | None:
+    """Return provider ``cost_in_usd_ticks`` converted to USD, if present."""
+    usage = _usage_mapping(response)
+    if usage is None:
+        return None
+    ticks = getattr(usage, "cost_in_usd_ticks", None)
+    if ticks is None and isinstance(usage, dict):
+        ticks = usage.get("cost_in_usd_ticks")
+    if ticks is None:
+        return None
+    try:
+        return float(ticks) / COST_USD_TICKS_PER_DOLLAR
+    except (TypeError, ValueError):
+        return None
+
+
+def estimate_code_interpreter_cost_usd(response: Any) -> float:
+    """Estimate code-execution tool fees ($5 / 1k successful calls)."""
+    return extract_code_execution_call_count(response) * CODE_INTERPRETER_USD_PER_CALL
+
+
+def extract_code_interpreter_outputs(response: Any) -> list[dict[str, Any]]:
+    """Return ``code_interpreter_call`` items (code + outputs when included)."""
+    found: list[dict[str, Any]] = []
+    for item in getattr(response, "output", None) or []:
+        converted = responses_output_item_to_input(item)
+        if not converted or converted.get("type") != CODE_INTERPRETER_CALL_TYPE:
+            continue
+        found.append(converted)
+    return found
+
+
+def format_code_interpreter_output_text(response: Any) -> str:
+    """Build a compact readable summary of code_interpreter stdout/logs.
+
+    Used when the model returns little/no assistant text but the include
+    ``code_interpreter_call.outputs`` payload has logs.
+    """
+    blocks: list[str] = []
+    for call in extract_code_interpreter_outputs(response):
+        code = call.get("code")
+        logs_parts: list[str] = []
+        for out in call.get("outputs") or []:
+            if isinstance(out, dict):
+                otype = out.get("type")
+                if otype == "logs" or "logs" in out:
+                    raw_logs = out.get("logs")
+                    if isinstance(raw_logs, str):
+                        try:
+                            parsed = json.loads(raw_logs)
+                        except (TypeError, ValueError):
+                            parsed = None
+                        if isinstance(parsed, dict):
+                            stdout = str(parsed.get("stdout") or "").strip()
+                            stderr = str(parsed.get("stderr") or "").strip()
+                            if stdout:
+                                logs_parts.append(stdout)
+                            if stderr:
+                                logs_parts.append(f"[stderr]\n{stderr}")
+                        elif raw_logs.strip():
+                            logs_parts.append(raw_logs.strip())
+                    elif raw_logs:
+                        logs_parts.append(str(raw_logs).strip())
+                elif otype == "image":
+                    url = out.get("url")
+                    if url:
+                        logs_parts.append(f"[image] {url}")
+            else:
+                text = getattr(out, "logs", None) or getattr(out, "text", None)
+                if text:
+                    logs_parts.append(str(text).strip())
+        body = "\n".join(part for part in logs_parts if part).strip()
+        if not body and not code:
+            continue
+        chunk = "Code execution result:"
+        if code:
+            chunk += f"\n```\n{str(code).strip()}\n```"
+        if body:
+            chunk += f"\n{body}"
+        blocks.append(chunk)
+    return "\n\n".join(blocks).strip()
 
 
 # Families documented to accept reasoning_effort (Chat Completions) or
@@ -1057,6 +1222,7 @@ def _responses_create_args(
     prompt_cache_key: str | None = None,
     previous_response_id: str | None = None,
     text: dict[str, Any] | None = None,
+    include: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build kwargs for ``client.responses.create``."""
     args: dict[str, Any] = {
@@ -1077,6 +1243,8 @@ def _responses_create_args(
         args["previous_response_id"] = previous_response_id
     if text:
         args["text"] = text
+    if include:
+        args["include"] = list(include)
     if _should_send_reasoning_effort(model, reasoning_effort):
         args["reasoning"] = {
             "effort": str(reasoning_effort).strip().lower(),
@@ -1099,6 +1267,7 @@ async def async_responses_create(
     prompt_cache_key: str | None = None,
     previous_response_id: str | None = None,
     text: dict[str, Any] | None = None,
+    include: list[str] | None = None,
 ) -> Any:
     """Call ``responses.create`` and return the raw response object."""
     args = _responses_create_args(
@@ -1113,6 +1282,7 @@ async def async_responses_create(
         prompt_cache_key=prompt_cache_key,
         previous_response_id=previous_response_id,
         text=text,
+        include=include,
     )
     LOGGER.debug(
         "responses.create model=%s tools=%s prev=%s cache_key=%s",

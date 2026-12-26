@@ -110,8 +110,13 @@ class UsageTracker:
         service: str = "conversation",
         input_price_per_m: float = DEFAULT_INPUT_PRICE_PER_M,
         output_price_per_m: float = DEFAULT_OUTPUT_PRICE_PER_M,
+        extra_cost_usd: float = 0.0,
     ) -> None:
-        """Record a completed API call."""
+        """Record a completed API call.
+
+        ``extra_cost_usd`` covers non-token fees (e.g. code_interpreter
+        server-tool calls at $5 / 1k).
+        """
         prompt_tokens = max(int(prompt_tokens or 0), 0)
         completion_tokens = max(int(completion_tokens or 0), 0)
         cached_tokens = max(int(cached_tokens or 0), 0)
@@ -119,6 +124,10 @@ class UsageTracker:
         cost = (prompt_tokens / 1_000_000) * input_price_per_m + (
             completion_tokens / 1_000_000
         ) * output_price_per_m
+        try:
+            cost += max(float(extra_cost_usd or 0.0), 0.0)
+        except (TypeError, ValueError):
+            pass
 
         snap = self.snapshot
         snap.prompt_tokens += prompt_tokens

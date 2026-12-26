@@ -31,6 +31,7 @@ from .const import (
     CONF_FAST_MODEL,
     CONF_HOME_CONTEXT,
     CONF_INTERACTION_MODE,
+    CONF_CODE_INTERPRETER,
     CONF_LIVE_SEARCH,
     CONF_LIVE_SEARCH_STRATEGY,
     CONF_LOCATION_CONTEXT,
@@ -55,6 +56,7 @@ from .const import (
     RECOMMENDED_FAST_MODEL,
     RECOMMENDED_HOME_CONTEXT,
     RECOMMENDED_INTERACTION_MODE,
+    RECOMMENDED_CODE_INTERPRETER,
     RECOMMENDED_LIVE_SEARCH,
     RECOMMENDED_LIVE_SEARCH_STRATEGY,
     RECOMMENDED_MAX_TOKENS,
@@ -516,13 +518,26 @@ class OpenAIConversationEntity(
         )
         search_filters = search_filters_from_options(options)
 
-        # Inline strategy: web_search / x_search sit beside HA tools in one
-        # Responses loop (model chooses). Skip the legacy pre-search pass.
-        if (
+        code_interpreter = bool(
+            options.get(CONF_CODE_INTERPRETER, RECOMMENDED_CODE_INTERPRETER)
+        )
+        use_inline = bool(
             live_search
             and live_search != LIVE_SEARCH_OFF
             and search_strategy == LIVE_SEARCH_STRATEGY_INLINE
-        ):
+        )
+        # Presearch + code_interpreter: keep the legacy search brief, then run
+        # the Responses loop with CI (search tools are not re-attached). Inline
+        # (or CI alone) enters the Responses loop directly.
+        use_responses_loop = use_inline or (
+            code_interpreter
+            and not (
+                live_search
+                and live_search != LIVE_SEARCH_OFF
+                and search_strategy == LIVE_SEARCH_STRATEGY_PRESEARCH
+            )
+        )
+        if use_responses_loop:
             try:
                 await self._async_handle_chat_log(
                     chat_log,
@@ -532,9 +547,10 @@ class OpenAIConversationEntity(
                     agent_id=user_input.agent_id,
                     service="conversation",
                     fallback_model=fallback_model,
-                    inline_live_search=live_search,
+                    inline_live_search=live_search if use_inline else None,
                     show_citations=show_citations_effective,
                     search_filters=search_filters,
+                    code_interpreter=code_interpreter,
                 )
             except HomeAssistantError:
                 raise
@@ -558,8 +574,9 @@ class OpenAIConversationEntity(
             )
 
         # Legacy presearch (default / BC): Responses search pass, then Chat
-        # Completions tool loop. Previously skipped whenever HA tools were
-        # present (#26). Pipeline mode uses an inverted heuristic (#30).
+        # Completions tool loop (or Responses when code_interpreter is on).
+        # Previously skipped whenever HA tools were present (#26). Pipeline
+        # mode uses an inverted heuristic (#30).
         use_search = should_use_live_search(
             user_input.text,
             interaction_mode=mode,
@@ -638,7 +655,12 @@ class OpenAIConversationEntity(
                     last_user is not None and last_user.attachments
                 )
 
-                if text and not ha_tools_available and not has_attachments:
+                if (
+                    text
+                    and not ha_tools_available
+                    and not has_attachments
+                    and not code_interpreter
+                ):
                     # Search-only path (chat_only or no LLM HASS API)
                     async for _ in chat_log.async_add_assistant_content(
                         conversation.AssistantContent(
@@ -658,10 +680,12 @@ class OpenAIConversationEntity(
                         ),
                     )
 
-                if text and (ha_tools_available or has_attachments):
+                if text and (
+                    ha_tools_available or has_attachments or code_interpreter
+                ):
                     # Two-pass (#26): inject live findings into the tool /
-                    # attachment loop so Assist control, documents/images, and
-                    # live search work together.
+                    # attachment / code_interpreter loop so Assist control,
+                    # documents/images, live search, and CI work together.
                     brief = text.strip()
                     if len(brief) > 4000:
                         brief = brief[:4000] + "…"
@@ -703,7 +727,9 @@ class OpenAIConversationEntity(
                     err,
                 )
 
-        # Shared chat-completions + tool loop (entity base)
+        # Shared chat-completions + tool loop (entity base). When
+        # code_interpreter is on after a presearch brief, this enters the
+        # Responses loop with CI (search tools stay off — brief already ran).
         try:
             await self._async_handle_chat_log(
                 chat_log,
@@ -713,6 +739,7 @@ class OpenAIConversationEntity(
                 agent_id=user_input.agent_id,
                 service="conversation",
                 fallback_model=fallback_model,
+                code_interpreter=code_interpreter,
             )
         except HomeAssistantError:
             raise
