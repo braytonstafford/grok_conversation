@@ -98,7 +98,6 @@ def test_parse_rejects_case_variants_and_non_identifiers() -> None:
         "Shell_Command.x",
         "notify.notify",
         "rest_command.x",
-        "scene.turn_on",
     ):
         assert (
             validate_custom_tools_option(
@@ -113,6 +112,23 @@ def test_parse_rejects_case_variants_and_non_identifiers() -> None:
             )
             == "custom_tools_blocked_service"
         ), service
+
+    # scene is allowlisted (member exposure is enforced at runtime).
+    assert (
+        validate_custom_tools_option(
+            """
+- name: activate_scene
+  description: Activate a scene
+  parameters: {type: object, properties: {}}
+  action:
+    type: service
+    service: scene.turn_on
+    target:
+      entity_id: scene.movie_night
+"""
+        )
+        is None
+    )
 
     # Split form with mixed case
     assert (
@@ -538,6 +554,66 @@ async def test_custom_service_tool_denies_unexposed_entity(
     except HomeAssistantError as err:
         assert "not exposed" in str(err).lower()
     assert called is False
+
+
+async def test_scene_turn_on_requires_controlled_entities_exposed(
+    hass: HomeAssistant,
+) -> None:
+    """scene.turn_on is denied when any scene member is not Assist-exposed."""
+    hass.states.async_set("light.living", "off")
+    hass.states.async_set("light.hidden", "off")
+    hass.states.async_set(
+        "scene.movie_night",
+        "scening",
+        {"entity_id": ["light.living", "light.hidden"]},
+    )
+    async_expose_entity(hass, "conversation", "scene.movie_night", True)
+    async_expose_entity(hass, "conversation", "light.living", True)
+    async_expose_entity(hass, "conversation", "light.hidden", False)
+
+    yaml_text = """
+- name: start_movie
+  description: Activate movie night
+  parameters:
+    type: object
+    properties: {}
+  action:
+    type: service
+    service: scene.turn_on
+    target:
+      entity_id: scene.movie_night
+"""
+    tool = build_custom_tools(yaml_text)[0]
+    api = _mock_llm_api(hass, tool)
+    called = False
+
+    async def _capture(_call):
+        nonlocal called
+        called = True
+
+    hass.services.async_register("scene", "turn_on", _capture)
+    try:
+        await tool.async_call(
+            hass,
+            llm.ToolInput(tool_name="start_movie", tool_args={}),
+            api.llm_context,
+        )
+        raise AssertionError(
+            "expected HomeAssistantError for unexposed scene member"
+        )
+    except HomeAssistantError as err:
+        assert "not exposed" in str(err).lower()
+        assert "light.hidden" in str(err).lower()
+    assert called is False
+
+    # All members exposed → call proceeds.
+    async_expose_entity(hass, "conversation", "light.hidden", True)
+    await tool.async_call(
+        hass,
+        llm.ToolInput(tool_name="start_movie", tool_args={}),
+        api.llm_context,
+    )
+    assert called is True
 
 
 async def test_template_limited_blocks_states_access(hass: HomeAssistant) -> None:

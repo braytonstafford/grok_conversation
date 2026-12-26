@@ -67,6 +67,9 @@ _SERVICE_ID_RE = re.compile(r"^[a-z0-9_]+$")
 
 # Conservative allowlist of domains that custom service/script actions may call.
 # ``script`` is further limited to exposed ``script.<object_id>`` entities.
+# ``scene`` additionally requires every entity in the scene's ``entity_id``
+# attribute to be Assist-exposed (activating a scene can otherwise turn on
+# unexposed members).
 _ALLOWED_SERVICE_DOMAINS = frozenset(
     {
         "light",
@@ -75,9 +78,7 @@ _ALLOWED_SERVICE_DOMAINS = frozenset(
         "cover",
         "climate",
         "media_player",
-        # scene.turn_on can apply states to unexposed entities inside the scene
-        # (same class of indirect effect as scripts; Assist can activate exposed
-        # scenes too — we omit scene so custom tools cannot widen that surface).
+        "scene",
         "input_boolean",
         "input_button",
         "input_number",
@@ -619,6 +620,35 @@ def _ensure_entities_exposed(
     return exposed
 
 
+def _scene_controlled_entity_ids(
+    hass: HomeAssistant, scene_entity_ids: list[str] | set[str]
+) -> set[str]:
+    """Return entities controlled by the given scenes (``entity_id`` attr)."""
+    members: set[str] = set()
+    for scene_id in scene_entity_ids:
+        state = hass.states.get(scene_id)
+        if state is None:
+            raise HomeAssistantError(f"Entity '{scene_id}' not found.")
+        raw = state.attributes.get(ATTR_ENTITY_ID)
+        if raw is None:
+            continue
+        if isinstance(raw, str):
+            items = [raw]
+        elif isinstance(raw, (list, tuple, set)):
+            items = list(raw)
+        else:
+            raise HomeAssistantError(
+                f"Scene '{scene_id}' has an invalid entity_id attribute."
+            )
+        for item in items:
+            if not isinstance(item, str):
+                continue
+            entity_id = item.strip()
+            if entity_id:
+                members.add(entity_id)
+    return members
+
+
 def _validate_tool_args(
     parameters: dict[str, Any], tool_args: dict[str, Any]
 ) -> None:
@@ -771,6 +801,13 @@ class CustomYamlTool(llm.Tool):
             # that require a target; HA will validate. Script-without-entity is
             # not reachable because ACTION_SCRIPT always adds the script entity.
             exposed = []
+
+        # scene.turn_on applies member states; require every controlled entity
+        # (from the scene's entity_id attribute) to be Assist-exposed too.
+        if domain == "scene" and exposed:
+            members = _scene_controlled_entity_ids(hass, exposed)
+            if members:
+                _ensure_entities_exposed(hass, members, assistant)
 
         service_data = _strip_target_keys(dict(data))
         call_kwargs: dict[str, Any] = {
