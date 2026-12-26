@@ -42,6 +42,7 @@ from .api_helpers import (
     extract_responses_text,
     extract_usage,
     format_citations,
+    responses_output_to_input_items,
 )
 from .const import (
     CONF_BUDGET_WARN_USD,
@@ -1012,6 +1013,42 @@ class GrokBaseLLMEntity(Entity):
             ) from last_error
         raise HomeAssistantError(f"Error talking to xAI: {last_error}") from last_error
 
+    async def _async_deliver_assistant_text(
+        self,
+        chat_log: conversation.ChatLog,
+        agent_id: str,
+        text: str,
+    ) -> None:
+        """Add final assistant text, preferring the Assist delta stream.
+
+        Inline Live Search uses non-streaming ``responses.create`` (server
+        tools + function calls). Delivering the finished answer through
+        ``async_add_delta_content_stream`` keeps Assist from sitting blank
+        until a single bulk ``async_add_assistant_content`` lands.
+        """
+        if not text:
+            return
+        if hasattr(chat_log, "async_add_delta_content_stream"):
+
+            async def _delta_chunks() -> AsyncGenerator[
+                conversation.AssistantContentDeltaDict, None
+            ]:
+                yield {"role": "assistant"}
+                # Chunk so the delta listener can paint progressively.
+                size = 48
+                for i in range(0, len(text), size):
+                    yield {"content": text[i : i + size]}
+
+            async for _ in chat_log.async_add_delta_content_stream(
+                agent_id, _delta_chunks()
+            ):
+                pass
+            return
+        async for _ in chat_log.async_add_assistant_content(
+            conversation.AssistantContent(agent_id=agent_id, content=text)
+        ):
+            pass
+
     async def _async_responses_inline_search_loop(
         self,
         *,
@@ -1033,6 +1070,11 @@ class GrokBaseLLMEntity(Entity):
         Server-side search tools run inside xAI. Client-side ``function_call``
         items execute through the HA LLM API, then continue via
         ``previous_response_id`` + ``function_call_output``.
+
+        Final assistant text is delivered via the Assist delta stream so the
+        UI is not blank while waiting for a bulk content write. If the
+        iteration cap is hit, the best text gathered so far is returned
+        (matching the Chat Completions loop) instead of raising.
         """
         default_max_tokens = (
             RECOMMENDED_AI_TASK_MAX_TOKENS
@@ -1079,7 +1121,10 @@ class GrokBaseLLMEntity(Entity):
         tools = [*search_tools, *ha_tools] or None
 
         input_items, instructions = chat_messages_to_responses_input(request_messages)
+        # Base history for id-less replay; grows with server-side output items.
+        replay_base: list[dict[str, Any]] = list(input_items)
         previous_response_id: str | None = None
+        last_text: str | None = None
 
         for _iteration in range(max_iterations):
             try:
@@ -1131,15 +1176,14 @@ class GrokBaseLLMEntity(Entity):
             text = extract_responses_text(response)
             if show_citations and not function_calls:
                 text = text + format_citations(extract_responses_citations(response))
+            if text:
+                last_text = text
 
             if not function_calls:
                 if text:
-                    async for _ in chat_log.async_add_assistant_content(
-                        conversation.AssistantContent(
-                            agent_id=agent_id, content=text
-                        )
-                    ):
-                        pass
+                    await self._async_deliver_assistant_text(
+                        chat_log, agent_id, text
+                    )
                     if working_messages is not None:
                         working_messages.append(
                             {"role": "assistant", "content": text}
@@ -1222,22 +1266,34 @@ class GrokBaseLLMEntity(Entity):
                         }
                     )
 
-            previous_response_id = getattr(response, "id", None)
-            if not previous_response_id:
-                # Provider omitted id — replay full history instead.
-                input_items, instructions = chat_messages_to_responses_input(
-                    working_messages
-                    if working_messages is not None
-                    else self._messages_from_chat_log(chat_log)
-                )
-                previous_response_id = None
-            else:
+            previous_response_id = getattr(response, "id", None) or None
+            if previous_response_id:
                 input_items = function_outputs
                 instructions = None
+            else:
+                # Provider omitted id — replay base + server-side output
+                # (web_search_call / reasoning / function_call) + our outputs
+                # so earlier search context survives.
+                LOGGER.debug(
+                    "Responses id missing; replaying output items including "
+                    "server-side search/reasoning"
+                )
+                replay_base.extend(responses_output_to_input_items(response))
+                replay_base.extend(function_outputs)
+                input_items = list(replay_base)
+                instructions = None
+                previous_response_id = None
 
-        raise HomeAssistantError(
-            "Exceeded maximum number of tool call iterations with live search"
+        # Match Chat Completions: stop after the cap and keep what we have.
+        LOGGER.warning(
+            "Exceeded maximum tool iterations (%s) with inline live search; "
+            "returning best answer so far",
+            max_iterations,
         )
+        if last_text:
+            await self._async_deliver_assistant_text(chat_log, agent_id, last_text)
+            if working_messages is not None:
+                working_messages.append({"role": "assistant", "content": last_text})
 
     async def _async_tool_loop_stream(
         self,

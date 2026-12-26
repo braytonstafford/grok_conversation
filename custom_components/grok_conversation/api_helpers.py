@@ -413,6 +413,83 @@ def extract_responses_function_calls(response: Any) -> list[dict[str, str]]:
     return calls
 
 
+def responses_output_item_to_input(item: Any) -> dict[str, Any] | None:
+    """Serialize a Responses ``output`` item for replay as ``input``.
+
+    Used when ``previous_response_id`` is missing so server-side search /
+    reasoning items are not dropped from the next turn.
+    """
+    if item is None:
+        return None
+    if isinstance(item, dict):
+        return dict(item)
+    dump = getattr(item, "model_dump", None)
+    if callable(dump):
+        try:
+            data = dump(exclude_none=True)
+            if isinstance(data, dict) and data.get("type"):
+                return data
+        except Exception:  # noqa: BLE001
+            pass
+
+    item_type = getattr(item, "type", None)
+    if not item_type:
+        return None
+    if item_type == "function_call":
+        return {
+            "type": "function_call",
+            "call_id": str(
+                getattr(item, "call_id", None) or getattr(item, "id", None) or ""
+            ),
+            "name": str(getattr(item, "name", None) or ""),
+            "arguments": getattr(item, "arguments", None) or "{}",
+        }
+    if item_type == "message":
+        content = getattr(item, "content", None) or []
+        parts: list[dict[str, Any]] = []
+        for part in content:
+            if isinstance(part, dict):
+                parts.append(part)
+                continue
+            ptype = getattr(part, "type", None)
+            text = getattr(part, "text", None)
+            if ptype and text is not None:
+                parts.append({"type": ptype, "text": text})
+        role = getattr(item, "role", None) or "assistant"
+        return {"type": "message", "role": role, "content": parts}
+    # Best-effort for web_search_call / custom_tool_call / reasoning / etc.
+    payload: dict[str, Any] = {"type": item_type}
+    for attr in (
+        "id",
+        "status",
+        "action",
+        "query",
+        "queries",
+        "results",
+        "summary",
+        "content",
+        "name",
+        "input",
+        "output",
+        "arguments",
+        "call_id",
+    ):
+        val = getattr(item, attr, None)
+        if val is not None:
+            payload[attr] = val
+    return payload if len(payload) > 1 else {"type": item_type}
+
+
+def responses_output_to_input_items(response: Any) -> list[dict[str, Any]]:
+    """Convert all Responses ``output`` items into replayable ``input`` dicts."""
+    items: list[dict[str, Any]] = []
+    for item in getattr(response, "output", None) or []:
+        converted = responses_output_item_to_input(item)
+        if converted:
+            items.append(converted)
+    return items
+
+
 def build_live_search_tools(
     live_search: str,
     *,

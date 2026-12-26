@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import openai
 import pytest
 import voluptuous as vol
 from homeassistant.components import conversation
 from homeassistant.components.conversation.chat_log import ChatLog
+from homeassistant.const import CONF_API_KEY
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import llm
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -19,16 +21,26 @@ from custom_components.grok_conversation.api_helpers import (
     chat_tool_to_responses_function,
     extract_responses_function_calls,
     normalize_live_search_strategy,
+    responses_output_item_to_input,
+    responses_output_to_input_items,
+    search_filters_from_options,
 )
+from custom_components.grok_conversation.config_flow import RECOMMENDED_OPTIONS
 from custom_components.grok_conversation.const import (
     CONF_CHAT_MODEL,
     CONF_FALLBACK_MODEL,
     CONF_INTERACTION_MODE,
     CONF_LIVE_SEARCH,
     CONF_LIVE_SEARCH_STRATEGY,
+    CONF_SEARCH_ALLOWED_DOMAINS,
+    CONF_SEARCH_ALLOWED_X_HANDLES,
+    CONF_SEARCH_FROM_DATE,
+    CONF_SEARCH_TO_DATE,
+    DOMAIN,
     LIVE_SEARCH_STRATEGY_INLINE,
     LIVE_SEARCH_STRATEGY_PRESEARCH,
     MODE_CHAT_ONLY,
+    RECOMMENDED_AI_TASK_OPTIONS,
     RECOMMENDED_LIVE_SEARCH_STRATEGY,
 )
 from custom_components.grok_conversation.entity import format_tool
@@ -397,3 +409,406 @@ async def test_old_config_missing_strategy_is_presearch() -> None:
     assert (
         normalize_live_search_strategy(None) == LIVE_SEARCH_STRATEGY_PRESEARCH
     )
+
+
+def test_responses_output_preserves_server_side_items() -> None:
+    """Id-less replay serialization keeps web_search_call / reasoning / message."""
+    web = SimpleNamespace(type="web_search_call", id="ws_1", status="completed")
+    reasoning = SimpleNamespace(type="reasoning", id="rs_1", summary="thinking")
+    part = SimpleNamespace(type="output_text", text="hi")
+    msg = SimpleNamespace(type="message", role="assistant", content=[part])
+    fc = SimpleNamespace(
+        type="function_call",
+        call_id="c1",
+        name="test_light",
+        arguments="{}",
+    )
+    response = MagicMock()
+    response.output = [web, reasoning, msg, fc]
+    items = responses_output_to_input_items(response)
+    types = [i["type"] for i in items]
+    assert types == ["web_search_call", "reasoning", "message", "function_call"]
+    assert items[0]["id"] == "ws_1"
+    assert items[1]["summary"] == "thinking"
+    assert items[2]["content"] == [{"type": "output_text", "text": "hi"}]
+    assert items[3]["call_id"] == "c1"
+    assert responses_output_item_to_input({"type": "x_search_call", "id": "x1"}) == {
+        "type": "x_search_call",
+        "id": "x1",
+    }
+
+
+async def test_inline_and_presearch_filters_reach_tools(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """#54 domain/handle/date filters attach to search tools in both strategies."""
+    filters = search_filters_from_options(
+        {
+            CONF_SEARCH_ALLOWED_DOMAINS: "docs.x.ai, example.com",
+            CONF_SEARCH_ALLOWED_X_HANDLES: "@SpaceX",
+            CONF_SEARCH_FROM_DATE: "2026-01-01",
+            CONF_SEARCH_TO_DATE: "2026-12-31",
+        }
+    )
+    entity = _conversation_entity(hass, mock_config_entry)
+
+    # --- Inline: filters on responses.create tools ---
+    mock_openai_client.responses.create = AsyncMock(
+        return_value=_responses_payload(text="Filtered inline.")
+    )
+    chat_log = ChatLog(hass=hass, conversation_id="conv-filters-inline")
+    chat_log.async_add_user_content(conversation.UserContent(content="News?"))
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log,
+        model="grok-4.3-latest",
+        options={CONF_CHAT_MODEL: "grok-4.3-latest", CONF_FALLBACK_MODEL: ""},
+        messages=[
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "News?"},
+        ],
+        agent_id=entity.entity_id,
+        service="conversation",
+        fallback_model="",
+        inline_live_search="full",
+        show_citations=False,
+        search_filters=filters,
+    )
+    inline_tools = mock_openai_client.responses.create.await_args.kwargs["tools"]
+    web = next(t for t in inline_tools if t["type"] == "web_search")
+    x = next(t for t in inline_tools if t["type"] == "x_search")
+    assert web["filters"]["allowed_domains"] == ["docs.x.ai", "example.com"]
+    assert x["allowed_x_handles"] == ["SpaceX"]
+    assert x["from_date"] == "2026-01-01"
+    assert x["to_date"] == "2026-12-31"
+
+    # --- Presearch: same filters via async_responses_completion ---
+    mock_openai_client.responses.create.reset_mock()
+    mock_openai_client.responses.create = AsyncMock(
+        return_value=_responses_payload(text="Filtered presearch.")
+    )
+    mock_openai_client.chat.completions.create = AsyncMock(
+        side_effect=AssertionError("chat_only presearch should finish on Responses")
+    )
+    hass.config_entries.async_update_entry(
+        mock_config_entry,
+        options={
+            **dict(mock_config_entry.options),
+            CONF_LIVE_SEARCH: "full",
+            CONF_LIVE_SEARCH_STRATEGY: LIVE_SEARCH_STRATEGY_PRESEARCH,
+            CONF_INTERACTION_MODE: MODE_CHAT_ONLY,
+            CONF_SEARCH_ALLOWED_DOMAINS: "docs.x.ai, example.com",
+            CONF_SEARCH_ALLOWED_X_HANDLES: "@SpaceX",
+            CONF_SEARCH_FROM_DATE: "2026-01-01",
+            CONF_SEARCH_TO_DATE: "2026-12-31",
+        },
+    )
+    with (
+        patch(
+            "custom_components.grok_conversation.openai.AsyncOpenAI",
+            return_value=mock_openai_client,
+        ),
+        patch(
+            "custom_components.grok_conversation.async_validate_voice_access",
+            return_value=(True, "ok"),
+        ),
+        patch(
+            "custom_components.grok_conversation.get_async_client",
+            return_value=None,
+        ),
+    ):
+        assert await hass.config_entries.async_reload(mock_config_entry.entry_id)
+        await hass.async_block_till_done()
+    mock_config_entry.runtime_data = mock_openai_client
+
+    entity = _conversation_entity(hass, mock_config_entry)
+    chat_log = ChatLog(hass=hass, conversation_id="conv-filters-presearch")
+    user_input = conversation.ConversationInput(
+        text="What is the latest news?",
+        context=Context(),
+        conversation_id="conv-filters-presearch",
+        device_id=None,
+        satellite_id=None,
+        language="en",
+        agent_id=entity.entity_id,
+    )
+    result = await entity._async_handle_message_inner(user_input, chat_log)  # noqa: SLF001
+    speech = result.response.speech.get("plain", {}).get("speech") or ""
+    assert "Filtered presearch" in speech
+    pre_tools = mock_openai_client.responses.create.await_args.kwargs["tools"]
+    web = next(t for t in pre_tools if t["type"] == "web_search")
+    x = next(t for t in pre_tools if t["type"] == "x_search")
+    assert web["filters"]["allowed_domains"] == ["docs.x.ai", "example.com"]
+    assert x["allowed_x_handles"] == ["SpaceX"]
+    assert x["from_date"] == "2026-01-01"
+    assert x["to_date"] == "2026-12-31"
+
+
+async def test_inline_search_streams_final_text_via_delta(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """In-loop final answer is delivered through the Assist delta stream."""
+    entity = _conversation_entity(hass, mock_config_entry)
+    assert getattr(entity, "supports_streaming", False) is True
+    answer = "Score is 3-1 after extra time."
+    mock_openai_client.responses.create = AsyncMock(
+        return_value=_responses_payload(text=answer)
+    )
+    mock_openai_client.chat.completions.create = AsyncMock(
+        side_effect=AssertionError("inline must not use Chat Completions")
+    )
+
+    seen: list[dict[str, Any]] = []
+
+    def _listener(chat_log: ChatLog, delta: dict[str, Any]) -> None:
+        seen.append(dict(delta))
+
+    chat_log = ChatLog(hass=hass, conversation_id="conv-inline-stream")
+    chat_log.delta_listener = _listener
+    chat_log.async_add_user_content(conversation.UserContent(content="Score?"))
+
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log,
+        model="grok-4.3-latest",
+        options={CONF_CHAT_MODEL: "grok-4.3-latest", CONF_FALLBACK_MODEL: ""},
+        messages=[
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Score?"},
+        ],
+        agent_id=entity.entity_id,
+        service="conversation",
+        fallback_model="",
+        inline_live_search="web",
+        show_citations=False,
+        search_filters={},
+    )
+
+    content_bits = "".join(
+        d["content"] for d in seen if isinstance(d.get("content"), str)
+    )
+    assert content_bits == answer
+    assert any(d.get("role") == "assistant" for d in seen)
+    assert any(
+        isinstance(c, conversation.AssistantContent) and c.content == answer
+        for c in chat_log.content
+    )
+
+
+async def test_inline_search_iteration_cap_returns_best_answer(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Hitting the tool iteration cap soft-stops with the last assistant text."""
+    tool = _RecordingTool()
+    entity = _conversation_entity(hass, mock_config_entry)
+    # Always return a function call + partial text — never a terminal reply.
+    call_n = 0
+
+    async def _always_tool(**_kwargs: Any) -> Any:
+        nonlocal call_n
+        call_n += 1
+        return _responses_payload(
+            text="Still working…",
+            function_calls=[
+                {
+                    "call_id": f"call_loop_{call_n}",
+                    "name": "test_light",
+                    "arguments": '{"action":"turn_on"}',
+                }
+            ],
+            response_id=f"resp_loop_{call_n}",
+        )
+
+    mock_openai_client.responses.create = AsyncMock(side_effect=_always_tool)
+
+    chat_log = ChatLog(hass=hass, conversation_id="conv-inline-cap")
+    chat_log.llm_api = _mock_llm_api(hass, tool)
+    chat_log.async_add_user_content(conversation.UserContent(content="Loop"))
+
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log,
+        model="grok-4.3-latest",
+        options={CONF_CHAT_MODEL: "grok-4.3-latest", CONF_FALLBACK_MODEL: ""},
+        messages=[
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Loop"},
+        ],
+        agent_id=entity.entity_id,
+        service="conversation",
+        fallback_model="",
+        inline_live_search="web",
+        show_citations=False,
+        search_filters={},
+        max_iterations=2,
+    )
+
+    assert mock_openai_client.responses.create.await_count == 2
+    assert tool.calls  # tool ran at least once
+    assert any(
+        isinstance(c, conversation.AssistantContent)
+        and c.content == "Still working…"
+        and not c.tool_calls
+        for c in chat_log.content
+    )
+
+
+async def test_inline_search_idless_replay_keeps_server_items(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """When response.id is missing, replay input keeps web_search_call items."""
+    tool = _RecordingTool()
+    entity = _conversation_entity(hass, mock_config_entry)
+
+    first = _responses_payload(
+        text="",
+        function_calls=[
+            {
+                "call_id": "call_1",
+                "name": "test_light",
+                "arguments": '{"action":"turn_on"}',
+            }
+        ],
+        response_id="",
+    )
+    # Inject a server-side search item ahead of the function_call.
+    web_item = SimpleNamespace(
+        type="web_search_call", id="ws_keep", status="completed", query="lights"
+    )
+    first.output = [web_item, *list(first.output)]
+    first.id = None  # force id-less path
+
+    second = _responses_payload(text="Done after replay.", response_id="resp_2")
+    mock_openai_client.responses.create = AsyncMock(side_effect=[first, second])
+
+    chat_log = ChatLog(hass=hass, conversation_id="conv-inline-idless")
+    chat_log.llm_api = _mock_llm_api(hass, tool)
+    chat_log.async_add_user_content(conversation.UserContent(content="On"))
+
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log,
+        model="grok-4.3-latest",
+        options={CONF_CHAT_MODEL: "grok-4.3-latest", CONF_FALLBACK_MODEL: ""},
+        messages=[
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "On"},
+        ],
+        agent_id=entity.entity_id,
+        service="conversation",
+        fallback_model="",
+        inline_live_search="web",
+        show_citations=False,
+        search_filters={},
+    )
+
+    assert mock_openai_client.responses.create.await_count == 2
+    second_input = mock_openai_client.responses.create.await_args_list[1].kwargs["input"]
+    assert mock_openai_client.responses.create.await_args_list[1].kwargs.get(
+        "previous_response_id"
+    ) in (None, "")
+    assert any(
+        isinstance(item, dict)
+        and item.get("type") == "web_search_call"
+        and item.get("id") == "ws_keep"
+        for item in second_input
+    )
+    assert any(
+        isinstance(item, dict) and item.get("type") == "function_call_output"
+        for item in second_input
+    )
+    assert tool.calls == [{"action": "turn_on"}]
+
+
+async def test_existing_entry_loads_through_agent_without_strategy(
+    hass: HomeAssistant,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Legacy options (no live_search_strategy) load and stay on presearch."""
+    # Simulate an entry created before the strategy option existed.
+    options = {
+        k: v
+        for k, v in RECOMMENDED_OPTIONS.items()
+        if k != CONF_LIVE_SEARCH_STRATEGY
+    }
+    options[CONF_LIVE_SEARCH] = "web"
+    options[CONF_INTERACTION_MODE] = MODE_CHAT_ONLY
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="xAI Grok Legacy",
+        data={CONF_API_KEY: "test-key"},
+        options=options,
+        version=1,
+        minor_version=3,
+        subentries_data=[
+            {
+                "subentry_type": "ai_task_data",
+                "title": "Grok AI Task",
+                "data": dict(RECOMMENDED_AI_TASK_OPTIONS),
+                "unique_id": None,
+            }
+        ],
+    )
+    entry.add_to_hass(hass)
+
+    with (
+        patch(
+            "custom_components.grok_conversation.openai.AsyncOpenAI",
+            return_value=mock_openai_client,
+        ),
+        patch(
+            "custom_components.grok_conversation.config_flow.openai.AsyncOpenAI",
+            return_value=mock_openai_client,
+        ),
+        patch(
+            "custom_components.grok_conversation.async_validate_voice_access",
+            return_value=(True, "ok"),
+        ),
+        patch(
+            "custom_components.grok_conversation.get_async_client",
+            return_value=None,
+        ),
+        patch(
+            "custom_components.grok_conversation.config_flow.get_async_client",
+            return_value=None,
+        ),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    entry.runtime_data = mock_openai_client
+
+    assert CONF_LIVE_SEARCH_STRATEGY not in entry.options
+    assert (
+        normalize_live_search_strategy(entry.options.get(CONF_LIVE_SEARCH_STRATEGY))
+        == LIVE_SEARCH_STRATEGY_PRESEARCH
+    )
+
+    mock_openai_client.responses.create = AsyncMock(
+        return_value=_responses_payload(text="Legacy presearch ok.")
+    )
+    mock_openai_client.chat.completions.create = AsyncMock(
+        side_effect=AssertionError("chat_only search-only must not hit chat")
+    )
+
+    entity = _conversation_entity(hass, entry)
+    chat_log = ChatLog(hass=hass, conversation_id="conv-legacy-entry")
+    user_input = conversation.ConversationInput(
+        text="What is the weather?",
+        context=Context(),
+        conversation_id="conv-legacy-entry",
+        device_id=None,
+        satellite_id=None,
+        language="en",
+        agent_id=entity.entity_id,
+    )
+    result = await entity._async_handle_message_inner(user_input, chat_log)  # noqa: SLF001
+    speech = result.response.speech.get("plain", {}).get("speech") or ""
+    assert "Legacy presearch ok" in speech
+    assert mock_openai_client.responses.create.await_count >= 1
+    tools = mock_openai_client.responses.create.await_args.kwargs.get("tools") or []
+    assert any(t.get("type") == "web_search" for t in tools)
+    assert mock_openai_client.chat.completions.create.await_count == 0
