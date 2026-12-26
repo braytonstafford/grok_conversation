@@ -130,6 +130,10 @@ def test_build_evaluation_structure_converts_to_json_schema() -> None:
     assert set(
         schema["properties"]["location"]["properties"]["probabilities"]["properties"]
     ) == {"door", "other"}
+    assert set(schema["properties"]["location"]["properties"]["choice"]["enum"]) == {
+        "door",
+        "other",
+    }
     assert set(
         schema["properties"]["attention"]["properties"]["probabilities"]["properties"]
     ) == {"0", "1", "2"}
@@ -182,7 +186,8 @@ def test_parse_evaluation_response_builds_typed_answers(
                 "probabilities": {"door": 0.8, "other": 0.2},
             },
             "attention": {
-                "score": 1.2,
+                # Expected level = 0*0.1 + 1*0.7 + 2*0.2 = 1.1
+                "score": 1.1,
                 "probabilities": {"0": 0.1, "1": 0.7, "2": 0.2},
             },
         },
@@ -191,8 +196,94 @@ def test_parse_evaluation_response_builds_typed_answers(
     assert answers["delivered"].noul == pytest.approx(0.91)
     assert answers["location"].choice == "door"
     assert answers["location"].probabilities == {"door": 0.8, "other": 0.2}
-    assert answers["attention"].score == pytest.approx(1.2)
+    assert answers["attention"].score == pytest.approx(1.1)
     assert answers["attention"].probabilities == [0.1, 0.7, 0.2]
+
+
+@pytest.mark.parametrize(
+    ("raw", "match"),
+    [
+        (
+            {
+                "delivered": {"noul": 7},
+                "location": {
+                    "choice": "door",
+                    "probabilities": {"door": 0.8, "other": 0.2},
+                },
+            },
+            "noul",
+        ),
+        (
+            {
+                "delivered": {"noul": 0.9},
+                "location": {
+                    "choice": "not-an-option",
+                    "probabilities": {"door": 0.8, "other": 0.2},
+                },
+            },
+            "one of",
+        ),
+        (
+            {
+                "delivered": {"noul": 0.9},
+                "location": {
+                    "choice": "door",
+                    "probabilities": {"door": 0.8},
+                },
+            },
+            "exactly one entry",
+        ),
+        (
+            {
+                "delivered": {"noul": 0.9},
+                "location": {
+                    "choice": "other",
+                    "probabilities": {"door": 0.8, "other": 0.2},
+                },
+            },
+            "most likely",
+        ),
+        (
+            {
+                "delivered": {"noul": 0.9},
+                "location": {
+                    "choice": "door",
+                    "probabilities": {"door": 0.5, "other": 0.2},
+                },
+            },
+            "sum to about 1",
+        ),
+    ],
+)
+def test_parse_evaluation_response_rejects_invalid_answers(
+    stub_evaluation_types: None,
+    raw: dict,
+    match: str,
+) -> None:
+    """Invalid noul/choice answers raise HomeAssistantError."""
+    questions = {
+        "delivered": {"type": "noul", "instructions": "Arrived?"},
+        "location": {
+            "type": "choice",
+            "instructions": "Where?",
+            "criteria": {"door": "Front door", "other": "Elsewhere"},
+        },
+    }
+    with pytest.raises(HomeAssistantError, match=match):
+        parse_evaluation_response(raw, questions)
+
+
+def test_parse_evaluation_response_wraps_malformed_fields(
+    stub_evaluation_types: None,
+) -> None:
+    """Missing/non-numeric fields become HomeAssistantError naming the question."""
+    questions = {
+        "delivered": {"type": "noul", "instructions": "Arrived?"},
+    }
+    with pytest.raises(HomeAssistantError, match="delivered.*malformed"):
+        parse_evaluation_response({"delivered": {}}, questions)
+    with pytest.raises(HomeAssistantError, match="delivered.*malformed"):
+        parse_evaluation_response({"delivered": {"noul": "nope"}}, questions)
 
 
 async def test_entity_loads_without_evaluate_feature(

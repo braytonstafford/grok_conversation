@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import inspect
 from json import JSONDecodeError
+from math import isclose
 from typing import TYPE_CHECKING, Any
 
 import openai
@@ -69,6 +70,27 @@ def _structure_schema(fields: dict[Any, Any]) -> Any:
     return vol.Schema(fields)
 
 
+_PROBABILITY_ABS_TOL = 1e-6
+
+
+def _is_probability(value: Any) -> bool:
+    """Return whether a value is a finite probability in [0, 1]."""
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and 0 <= float(value) <= 1
+    )
+
+
+def _is_distribution(probabilities: list[float], size: int) -> bool:
+    """Return whether probabilities cover all criteria and sum to about 1."""
+    return (
+        len(probabilities) == size
+        and all(_is_probability(value) for value in probabilities)
+        and isclose(sum(probabilities), 1.0, abs_tol=_PROBABILITY_ABS_TOL)
+    )
+
+
 def build_evaluation_structure(questions: dict[str, Any]) -> Any:
     """Build a structured-output schema for an evaluation task's answers."""
     fields: dict[Any, Any] = {}
@@ -78,8 +100,17 @@ def build_evaluation_structure(questions: dict[str, Any]) -> Any:
             object_fields = {"noul": _number_field()}
         elif qtype == "choice":
             criteria = question["criteria"]
+            # Select/enum so the model can only return a valid criterion key.
             object_fields = {
-                "choice": {"selector": {"text": {}}, "required": True},
+                "choice": {
+                    "selector": {
+                        "select": {
+                            "options": list(criteria.keys()),
+                            "mode": "dropdown",
+                        }
+                    },
+                    "required": True,
+                },
                 "probabilities": {
                     "selector": {
                         "object": {
@@ -168,7 +199,12 @@ def build_evaluation_instructions(task: Any) -> str:
 def parse_evaluation_response(
     raw: dict[str, Any], questions: dict[str, Any]
 ) -> dict[str, Any]:
-    """Convert structured JSON into EvaluationAnswer instances."""
+    """Convert structured JSON into EvaluationAnswer instances.
+
+    Validates answers against the questions (core PR #196806 contract):
+    probabilities in [0, 1] summing to ~1, choice among criteria and most
+    likely, score within 0..len-1 matching the expected level index.
+    """
     noul_cls = getattr(ai_task, "NoulAnswer", None)
     choice_cls = getattr(ai_task, "ChoiceAnswer", None)
     score_cls = getattr(ai_task, "ScoreAnswer", None)
@@ -190,44 +226,109 @@ def parse_evaluation_response(
                 f"Grok evaluation answer for {question_id} was not an object"
             )
         qtype = question["type"]
-        if qtype == "noul":
-            answers[question_id] = noul_cls(noul=float(item["noul"]))
-        elif qtype == "choice":
-            probabilities = {
-                str(key): float(value)
-                for key, value in dict(item["probabilities"]).items()
-            }
-            answers[question_id] = choice_cls(
-                choice=str(item["choice"]),
-                probabilities=probabilities,
-            )
-        elif qtype == "score":
-            levels = question["criteria"]
-            probs_raw = item["probabilities"]
-            if isinstance(probs_raw, dict):
-                probabilities = [
-                    float(probs_raw[str(index)]) for index in range(len(levels))
-                ]
-            elif isinstance(probs_raw, list):
-                probabilities = [float(value) for value in probs_raw]
+        try:
+            if qtype == "noul":
+                noul = float(item["noul"])
+                if not _is_probability(noul):
+                    raise HomeAssistantError(
+                        f"Grok evaluation noul for {question_id} must be "
+                        "a probability between 0 and 1"
+                    )
+                answers[question_id] = noul_cls(noul=noul)
+            elif qtype == "choice":
+                criteria = question["criteria"]
+                choice = str(item["choice"])
+                if choice not in criteria:
+                    raise HomeAssistantError(
+                        f"Grok evaluation choice for {question_id} must be "
+                        f"one of {sorted(criteria)}; got {choice!r}"
+                    )
+                probs_raw = item["probabilities"]
+                if not isinstance(probs_raw, dict):
+                    raise HomeAssistantError(
+                        f"Grok evaluation probabilities for {question_id} "
+                        "must be an object"
+                    )
+                probabilities = {
+                    str(key): float(value) for key, value in probs_raw.items()
+                }
+                if set(probabilities) != set(criteria):
+                    raise HomeAssistantError(
+                        f"Grok evaluation probabilities for {question_id} "
+                        "must include exactly one entry per criterion"
+                    )
+                values = list(probabilities.values())
+                if not _is_distribution(values, len(criteria)):
+                    raise HomeAssistantError(
+                        f"Grok evaluation probabilities for {question_id} "
+                        "must be in [0, 1] and sum to about 1"
+                    )
+                if probabilities[choice] != max(values):
+                    raise HomeAssistantError(
+                        f"Grok evaluation choice for {question_id} must be "
+                        "the most likely option"
+                    )
+                answers[question_id] = choice_cls(
+                    choice=choice,
+                    probabilities=probabilities,
+                )
+            elif qtype == "score":
+                levels = question["criteria"]
+                raw_score = item["score"]
+                if isinstance(raw_score, bool) or not isinstance(
+                    raw_score, (int, float)
+                ):
+                    raise HomeAssistantError(
+                        f"Grok evaluation score for {question_id} must be "
+                        "a number"
+                    )
+                score = float(raw_score)
+                if not (0 <= score <= len(levels) - 1):
+                    raise HomeAssistantError(
+                        f"Grok evaluation score for {question_id} must be "
+                        f"between 0 and {len(levels) - 1}"
+                    )
+                probs_raw = item["probabilities"]
+                if isinstance(probs_raw, dict):
+                    probabilities = [
+                        float(probs_raw[str(index)])
+                        for index in range(len(levels))
+                    ]
+                elif isinstance(probs_raw, list):
+                    probabilities = [float(value) for value in probs_raw]
+                else:
+                    raise HomeAssistantError(
+                        f"Grok evaluation score probabilities for "
+                        f"{question_id} must be an object or list"
+                    )
+                if not _is_distribution(probabilities, len(levels)):
+                    raise HomeAssistantError(
+                        f"Grok evaluation score probabilities for "
+                        f"{question_id} must be in [0, 1] and sum to about 1"
+                    )
+                expected = sum(
+                    index * value
+                    for index, value in enumerate(probabilities)
+                )
+                if not isclose(score, expected, abs_tol=_PROBABILITY_ABS_TOL):
+                    raise HomeAssistantError(
+                        f"Grok evaluation score for {question_id} must match "
+                        "the expected level from its probabilities"
+                    )
+                answers[question_id] = score_cls(
+                    score=score,
+                    probabilities=probabilities,
+                )
             else:
                 raise HomeAssistantError(
-                    f"Grok evaluation score probabilities for {question_id} "
-                    "must be an object or list"
+                    f"Unsupported evaluation question type: {qtype}"
                 )
-            if len(probabilities) != len(levels):
-                raise HomeAssistantError(
-                    f"Grok evaluation score probabilities for {question_id} "
-                    f"expected {len(levels)} values"
-                )
-            answers[question_id] = score_cls(
-                score=float(item["score"]),
-                probabilities=probabilities,
-            )
-        else:
+        except HomeAssistantError:
+            raise
+        except (KeyError, TypeError, ValueError) as err:
             raise HomeAssistantError(
-                f"Unsupported evaluation question type: {qtype}"
-            )
+                f"Grok evaluation answer for {question_id} is malformed: {err}"
+            ) from err
     return answers
 
 
