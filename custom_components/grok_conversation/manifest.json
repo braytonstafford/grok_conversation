@@ -12,10 +12,18 @@
     "stt",
     "tts"
   ],
+  "categories": [
+    "ai_voice.voice_assistants",
+    "ai_voice.ai_models",
+    "ai_voice.speech"
+  ],
   "codeowners": [
     "@braytonstafford"
   ],
   "config_flow": true,
+  "connectivity": [
+    "cloud"
+  ],
   "dependencies": [
     "ai_task",
     "conversation"
