@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import AsyncGenerator
 from typing import Any
 
+from homeassistant.components import tts as tts_comp
 from homeassistant.components.tts import (
     ATTR_VOICE,
     TextToSpeechEntity,
@@ -19,7 +21,7 @@ from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import DOMAIN
-from .voice_api import XAIVoiceError, async_list_voices, async_tts
+from .voice_api import XAIVoiceError, async_list_voices, async_tts, async_tts_stream
 from .voice_const import (
     CONF_TTS_LANGUAGE,
     CONF_TTS_SPEED,
@@ -34,6 +36,10 @@ from .voice_const import (
 
 _LOGGER = logging.getLogger(__name__)
 PARALLEL_UPDATES = 4
+
+# HA 2026.7+ exposes these; keep getattr so older cores still import this module.
+_TTSAudioRequest = getattr(tts_comp, "TTSAudioRequest", None)
+_TTSAudioResponse = getattr(tts_comp, "TTSAudioResponse", None)
 
 
 async def async_setup_entry(
@@ -105,16 +111,19 @@ class XAIGrokTTSEntity(TextToSpeechEntity):
         """Voices for the Assist voice dropdown (all xAI voices are multilingual)."""
         default = self._entry.options.get(CONF_TTS_VOICE, RECOMMENDED_TTS_VOICE)
         items = [
-            Voice(vid, label) for vid, label in sorted(self._voices_map.items(), key=lambda x: x[1].lower())
+            Voice(vid, label)
+            for vid, label in sorted(
+                self._voices_map.items(), key=lambda x: x[1].lower()
+            )
         ]
         # Put configured default first
         items.sort(key=lambda v: (0 if v.voice_id == default else 1, v.name.lower()))
         return items
 
-    async def async_get_tts_audio(
-        self, message: str, language: str, options: dict[str, Any]
-    ) -> TtsAudioType:
-        """Generate MP3 audio via xAI /v1/tts."""
+    def _resolve_tts_params(
+        self, language: str, options: dict[str, Any]
+    ) -> tuple[str, str, float]:
+        """Resolve voice / language / speed for a TTS call."""
         voice_id = options.get(
             ATTR_VOICE,
             self._entry.options.get(CONF_TTS_VOICE, RECOMMENDED_TTS_VOICE),
@@ -122,11 +131,17 @@ class XAIGrokTTSEntity(TextToSpeechEntity):
         speed = float(
             self._entry.options.get(CONF_TTS_SPEED, RECOMMENDED_TTS_SPEED)
         )
-        # Prefer Assist-selected language; fall back to integration default
         lang = normalize_tts_language(
             language
             or self._entry.options.get(CONF_TTS_LANGUAGE, RECOMMENDED_TTS_LANGUAGE)
         )
+        return str(voice_id), lang, speed
+
+    async def async_get_tts_audio(
+        self, message: str, language: str, options: dict[str, Any]
+    ) -> TtsAudioType:
+        """Generate MP3 audio via unary xAI POST /v1/tts."""
+        voice_id, lang, speed = self._resolve_tts_params(language, options)
         api_key = self._entry.data.get("api_key", "")
         session = async_get_clientsession(self.hass)
 
@@ -147,3 +162,83 @@ class XAIGrokTTSEntity(TextToSpeechEntity):
             raise HomeAssistantError(str(err)) from err
 
         return "mp3", audio
+
+    if _TTSAudioRequest is not None and _TTSAudioResponse is not None:
+
+        async def async_stream_tts_audio(self, request: Any) -> Any:
+            """Stream MP3 via xAI WebSocket TTS, falling back to unary POST.
+
+            Uses HA's TTSAudioRequest / TTSAudioResponse when the core exposes
+            them. WebSocket protocol is the documented bidirectional
+            ``wss://…/v1/tts`` path; on any stream failure before/without usable
+            audio, falls back to the existing POST path.
+            """
+            assert _TTSAudioResponse is not None
+            return _TTSAudioResponse(
+                "mp3", self._async_stream_tts_audio_data(request)
+            )
+
+        async def _async_stream_tts_audio_data(
+            self, request: Any
+        ) -> AsyncGenerator[bytes]:
+            """Yield MP3 chunks from WebSocket TTS, or one POST blob on failure."""
+            voice_id, lang, speed = self._resolve_tts_params(
+                request.language, request.options
+            )
+            api_key = self._entry.data.get("api_key", "")
+            session = async_get_clientsession(self.hass)
+
+            buffered: list[str] = []
+            yielded_audio = False
+
+            async def _tee_message() -> AsyncGenerator[str]:
+                async for part in request.message_gen:
+                    buffered.append(part)
+                    yield part
+
+            try:
+                async for chunk in async_tts_stream(
+                    session,
+                    api_key,
+                    text_parts=_tee_message(),
+                    voice_id=voice_id,
+                    language=lang,
+                    speed=speed,
+                ):
+                    if chunk:
+                        yielded_audio = True
+                        yield chunk
+                if not yielded_audio:
+                    # audio.done with no deltas (or empty generator) → POST.
+                    raise XAIVoiceError(
+                        "xAI TTS stream completed with no audio"
+                    )
+                return
+            except XAIVoiceError as err:
+                if yielded_audio:
+                    _LOGGER.error(
+                        "xAI streaming TTS failed after audio started: %s", err
+                    )
+                    raise HomeAssistantError(str(err)) from err
+                _LOGGER.warning(
+                    "xAI streaming TTS failed (%s); falling back to POST /v1/tts",
+                    err,
+                )
+
+            # Drain any remaining message_gen parts the tee did not see.
+            async for part in request.message_gen:
+                buffered.append(part)
+            message = "".join(buffered)
+            try:
+                audio = await async_tts(
+                    session,
+                    api_key,
+                    text=message,
+                    voice_id=voice_id,
+                    language=lang,
+                    speed=speed,
+                )
+            except XAIVoiceError as err:
+                _LOGGER.error("xAI TTS fallback error: %s", err)
+                raise HomeAssistantError(str(err)) from err
+            yield audio

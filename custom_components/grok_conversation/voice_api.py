@@ -1,17 +1,33 @@
-"""Async helpers for xAI TTS and STT HTTP APIs."""
+"""Async helpers for xAI TTS and STT HTTP / WebSocket APIs."""
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import contextlib
+import json
 import logging
 import re
 import struct
+from collections.abc import AsyncIterator
 from typing import Any
+from urllib.parse import urlencode
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, FormData
+from aiohttp import (
+    ClientError,
+    ClientSession,
+    ClientTimeout,
+    ClientWSTimeout,
+    FormData,
+    WSMsgType,
+)
 
 from .voice_const import (
     XAI_STT_URL,
+    XAI_TTS_MAX_CHARS,
     XAI_TTS_URL,
+    XAI_TTS_WS_DELTA_MAX_CHARS,
+    XAI_TTS_WS_URL,
     XAI_VOICES,
     XAI_VOICES_URL,
     normalize_stt_language,
@@ -22,6 +38,9 @@ _LOGGER = logging.getLogger(__name__)
 
 _TIMEOUT_SHORT = ClientTimeout(total=20)
 _TIMEOUT_TTS = ClientTimeout(total=60)
+# ws_connect expects ClientWSTimeout (receive / close), not ClientTimeout.
+_TIMEOUT_TTS_WS = ClientWSTimeout(ws_receive=30.0, ws_close=10.0)
+_TTS_WS_CONNECT_TIMEOUT = 30.0
 _TIMEOUT_STT = ClientTimeout(total=120)
 
 
@@ -141,6 +160,11 @@ async def async_list_voices(
     return voices or dict(XAI_VOICES)
 
 
+def _clamp_tts_speed(speed: float) -> float:
+    """Clamp speech speed to the documented 0.7–1.5 range."""
+    return max(0.7, min(1.5, float(speed)))
+
+
 async def async_tts(
     session: ClientSession,
     api_key: str,
@@ -150,13 +174,12 @@ async def async_tts(
     language: str = "en",
     speed: float = 1.0,
 ) -> bytes:
-    """Synthesize speech; returns raw MP3 bytes."""
+    """Synthesize speech via unary POST /v1/tts; returns raw MP3 bytes."""
     if not text or not text.strip():
         raise XAIVoiceError("Empty TTS text")
-    # xAI max 15_000 chars per request
     message = text.strip()
-    if len(message) > 15000:
-        message = message[:15000]
+    if len(message) > XAI_TTS_MAX_CHARS:
+        message = message[:XAI_TTS_MAX_CHARS]
 
     lang = normalize_tts_language(language)
     payload: dict[str, Any] = {
@@ -170,7 +193,7 @@ async def async_tts(
         },
     }
     if speed and abs(speed - 1.0) > 0.01:
-        payload["speed"] = max(0.7, min(1.5, float(speed)))
+        payload["speed"] = _clamp_tts_speed(speed)
 
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -189,10 +212,6 @@ async def async_tts(
                 )
             content_type = (resp.headers.get("Content-Type") or "").lower()
             if "application/json" in content_type:
-                # Timestamped envelope
-                import base64
-                import json
-
                 data = json.loads(body)
                 audio_b64 = data.get("audio")
                 if not audio_b64:
@@ -201,6 +220,178 @@ async def async_tts(
             return body
     except ClientError as err:
         raise XAIVoiceError(f"xAI TTS network error: {err}") from err
+
+
+async def async_tts_stream(
+    session: ClientSession,
+    api_key: str,
+    *,
+    text_parts: AsyncIterator[str],
+    voice_id: str = "eve",
+    language: str = "en",
+    speed: float = 1.0,
+    optimize_streaming_latency: int = 1,
+) -> AsyncIterator[bytes]:
+    """Stream MP3 audio via the documented WebSocket TTS endpoint.
+
+    Protocol (docs.grok.com Text to Speech → Streaming TTS):
+    connect ``wss://…/v1/tts?...``, send ``text.delta`` / ``text.done``,
+    receive ``audio.delta`` (base64) then ``audio.done``.
+
+    Text is sent on a background task so ``audio.delta`` frames can be
+    yielded as soon as the server produces them (including before
+    ``text.done``), avoiding a send/receive stall under flow control.
+    """
+    lang = normalize_tts_language(language)
+    query: dict[str, str] = {
+        "language": lang,
+        "voice": voice_id or "eve",
+        "codec": "mp3",
+        "sample_rate": "24000",
+        "bit_rate": "128000",
+        "optimize_streaming_latency": str(
+            max(0, min(2, int(optimize_streaming_latency)))
+        ),
+    }
+    if speed and abs(float(speed) - 1.0) > 0.01:
+        query["speed"] = str(_clamp_tts_speed(speed))
+
+    url = f"{XAI_TTS_WS_URL}?{urlencode(query)}"
+    headers = {"Authorization": f"Bearer {api_key}"}
+    ws_cm = session.ws_connect(
+        url,
+        headers=headers,
+        heartbeat=30,
+        timeout=_TIMEOUT_TTS_WS,
+    )
+
+    try:
+        try:
+            ws = await asyncio.wait_for(
+                ws_cm.__aenter__(), timeout=_TTS_WS_CONNECT_TIMEOUT
+            )
+        except TimeoutError as err:
+            with contextlib.suppress(Exception):
+                await ws_cm.__aexit__(type(err), err, err.__traceback__)
+            raise XAIVoiceError(
+                f"xAI TTS WebSocket connect timed out after "
+                f"{_TTS_WS_CONNECT_TIMEOUT:.0f}s"
+            ) from err
+
+        send_error: BaseException | None = None
+        send_task: asyncio.Task[None] | None = None
+        got_audio = False
+        try:
+
+            async def _send_text() -> None:
+                nonlocal send_error
+                sent_any = False
+                try:
+                    async for part in text_parts:
+                        if not part:
+                            continue
+                        # Split oversized deltas (documented per-message cap).
+                        offset = 0
+                        while offset < len(part):
+                            delta = part[
+                                offset : offset + XAI_TTS_WS_DELTA_MAX_CHARS
+                            ]
+                            offset += XAI_TTS_WS_DELTA_MAX_CHARS
+                            await ws.send_json(
+                                {"type": "text.delta", "delta": delta}
+                            )
+                            sent_any = True
+                    if not sent_any:
+                        raise XAIVoiceError("Empty TTS text")
+                    await ws.send_json({"type": "text.done"})
+                except BaseException as err:
+                    send_error = err
+                    with contextlib.suppress(Exception):
+                        await ws.close()
+                    raise
+
+            send_task = asyncio.create_task(_send_text())
+            try:
+                async for msg in ws:
+                    if msg.type == WSMsgType.TEXT:
+                        try:
+                            event = json.loads(msg.data)
+                        except (TypeError, ValueError) as err:
+                            raise XAIVoiceError(
+                                f"xAI TTS stream returned invalid JSON: {err}"
+                            ) from err
+                        if not isinstance(event, dict):
+                            raise XAIVoiceError(
+                                "xAI TTS stream event was not an object"
+                            )
+                        event_type = event.get("type")
+                        if event_type == "audio.delta":
+                            delta = event.get("delta")
+                            if not isinstance(delta, str) or not delta:
+                                continue
+                            try:
+                                chunk = base64.b64decode(delta)
+                            except (TypeError, ValueError) as err:
+                                raise XAIVoiceError(
+                                    "xAI TTS stream audio decode failed: "
+                                    f"{err}"
+                                ) from err
+                            if chunk:
+                                got_audio = True
+                                yield chunk
+                        elif event_type == "audio.done":
+                            if not got_audio:
+                                raise XAIVoiceError(
+                                    "xAI TTS stream completed with no audio"
+                                )
+                            return
+                        elif event_type == "error":
+                            raise XAIVoiceError(
+                                f"xAI TTS stream error: "
+                                f"{event.get('message') or event}"
+                            )
+                        # Ignore session.updated / audio.clear / unknown.
+                    elif msg.type in (
+                        WSMsgType.CLOSED,
+                        WSMsgType.CLOSE,
+                        WSMsgType.CLOSING,
+                    ):
+                        raise XAIVoiceError(
+                            "xAI TTS WebSocket closed before audio.done"
+                        )
+                    elif msg.type == WSMsgType.ERROR:
+                        raise XAIVoiceError(
+                            f"xAI TTS WebSocket error: {ws.exception()}"
+                        )
+                raise XAIVoiceError(
+                    "xAI TTS stream ended before audio.done"
+                )
+            finally:
+                if send_task is not None and not send_task.done():
+                    send_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await send_task
+                elif send_task is not None:
+                    with contextlib.suppress(Exception):
+                        await send_task
+                if send_error is not None and not got_audio:
+                    # Prefer sender failure (e.g. empty text) for fallback.
+                    if isinstance(send_error, XAIVoiceError):
+                        raise send_error
+                    if isinstance(send_error, Exception):
+                        raise XAIVoiceError(
+                            f"xAI TTS WebSocket send failed: {send_error}"
+                        ) from send_error
+                    raise send_error
+        finally:
+            await ws_cm.__aexit__(None, None, None)
+    except XAIVoiceError:
+        raise
+    except ClientError as err:
+        raise XAIVoiceError(f"xAI TTS WebSocket network error: {err}") from err
+    except Exception as err:
+        # Catch protocol / unexpected failures so the entity can fall back.
+        raise XAIVoiceError(f"xAI TTS WebSocket failed: {err}") from err
 
 
 def _normalize_stt_keyterms(keyterms: str | list[str] | None) -> list[str]:
