@@ -33,7 +33,7 @@
           },
           "data_description": {
             "chat_model": "Model used for ai_task.generate_data. Options come from GET /v1/models.",
-            "image_model": "Model used for ai_task.generate_image. Default grok-imagine-image. Use grok-imagine-image-2.0 (or grok-imagine-image-quality) when attaching a reference image.",
+            "image_model": "Model used for ai_task.generate_image. Default grok-imagine-image. Use grok-imagine-image-2.0 when attaching a reference image (grok-imagine-image-quality was retired Nov 2 2026 and redirects to 2.0 at quality low).",
             "recommended": "When enabled, uses default max tokens and temperature."
           }
         }
@@ -62,6 +62,12 @@
           "llm_hass_api": "Home Assistant LLM API",
           "recommended": "Use recommended sampling settings",
           "live_search": "Live Search (Web / X)",
+          "search_allowed_domains": "Web search allowed domains",
+          "search_excluded_domains": "Web search excluded domains",
+          "search_allowed_x_handles": "X search allowed handles",
+          "search_excluded_x_handles": "X search excluded handles",
+          "search_from_date": "X search from date (YYYY-MM-DD)",
+          "search_to_date": "X search to date (YYYY-MM-DD)",
           "show_citations": "Show search citations",
           "send_user_name": "Include username in messages",
           "location_context": "Home location context",
@@ -75,20 +81,35 @@
           "tts_voice": "Default TTS voice",
           "tts_language": "Default TTS language",
           "tts_speed": "TTS speed (0.7–1.5)",
-          "stt_language": "Default STT language"
+          "stt_language": "Default STT language",
+          "stt_keyterms": "STT keyterms",
+          "stt_filler_words": "Keep STT filler words (uh/um)",
+          "stt_vad_threshold": "STT VAD threshold (0=off)"
         },
         "data_description": {
           "reasoning_effort": "Controls reasoning effort for Grok reasoning models (provider default / low / medium / high). Provider default omits the parameter so xAI applies its own default (often high); it does not disable reasoning.",
+          "live_search": "Enable xAI server-side Web and/or X search. Works with Assist tools (two-pass: search brief → tool loop).",
+          "search_allowed_domains": "Optional. Comma/newline-separated domains (max 5). When set, web search only uses these domains. Do not combine with excluded domains.",
+          "search_excluded_domains": "Optional. Comma/newline-separated domains (max 5) to skip. Ignored when allowed domains are set.",
+          "search_allowed_x_handles": "Optional. Comma/newline-separated X handles without @ (max 20). When set, X search only uses these accounts. Do not combine with excluded handles.",
+          "search_excluded_x_handles": "Optional. Comma/newline-separated X handles without @ (max 20) to skip. Ignored when allowed handles are set.",
+          "search_from_date": "Optional X search start date (YYYY-MM-DD, UTC). Leave empty for no lower bound.",
+          "search_to_date": "Optional X search end date (YYYY-MM-DD, exclusive UTC). Leave empty for no upper bound.",
           "vision_model": "Fallback for image services and AI Task attachments when the chat model cannot take images. An image-capable chat model always wins; this option is only used as a fallback. Default grok-4.3.",
           "fast_model": "Used when auto-routing detects a short/simple command. Default grok-4.3 (no separate fast model after the May 15 2026 retirement).",
-          "fallback_model": "Tried automatically if the primary model errors. Default grok-4.3."
+          "fallback_model": "Tried automatically if the primary model errors. Default grok-4.3.",
+          "stt_keyterms": "Optional. Comma/newline-separated terms to bias transcription (product names, proper nouns). Max 100 terms, 50 chars each.",
+          "stt_filler_words": "When off (default), xAI strips uh/um/er from the transcript. Turn on to keep filler words.",
+          "stt_vad_threshold": "Speech-probability gate (0.0–1.0). 0 (default) disables VAD and transcribes all audio. Higher values skip non-speech segments."
         }
       }
     },
     "error": {
       "model_not_supported": "This model is not supported, please select a different model",
       "model_retired": "This model has been retired by xAI. Choose a current model such as grok-4.3.",
-      "llm_api_not_found": "The selected LLM HASS API is not available."
+      "llm_api_not_found": "The selected LLM HASS API is not available.",
+      "search_date_invalid": "Enter a real calendar date as YYYY-MM-DD (for example 2026-09-28).",
+      "search_date_range_invalid": "From date must not be later than to date."
     }
   },
   "services": {
@@ -142,7 +163,7 @@
         },
         "reference_images": {
           "name": "Reference images",
-          "description": "Optional reference image(s) for editing. Media-source id, local path, camera/image entity, or public URL. Requires grok-imagine-image-2.0 or grok-imagine-image-quality (default grok-imagine-image rejects attachments). JPEG/PNG/WebP, max 10 MB each / 20 MB total, up to 5.",
+          "description": "Optional reference image(s) for editing. Media-source id, local path, camera/image entity, or public URL. Requires grok-imagine-image-2.0 (default grok-imagine-image rejects attachments; grok-imagine-image-quality is retired and redirects to 2.0 at quality low). JPEG/PNG/WebP, max 10 MB each / 20 MB total, up to 5.",
           "example": "/config/www/reference.png"
         }
       }

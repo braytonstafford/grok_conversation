@@ -40,6 +40,7 @@ from .api_helpers import (
     async_chat_completion,
     async_responses_completion,
     extract_usage,
+    search_filters_from_options,
 )
 from .const import (
     CONF_CHAT_MODEL,
@@ -140,9 +141,10 @@ def model_supports_image_quality(model: str | None) -> bool:
 def model_supports_image_edit(model: str | None) -> bool:
     """Return True if xAI docs show this model on ``/v1/images/edits``.
 
-    Documented edit examples use ``grok-imagine-image-2.0`` and
-    ``grok-imagine-image-quality`` (plus dated / ``-latest`` aliases).
-    Base ``grok-imagine-image`` is generation-only in the Imagine overview.
+    Documented edit examples use ``grok-imagine-image-2.0`` (recommended)
+    and the retired ``grok-imagine-image-quality`` slug (plus dated /
+    ``-latest`` aliases). After Nov 2 2026, quality redirects to 2.0 at
+    quality low. Base ``grok-imagine-image`` is generation-only.
     """
     mid = (model or "").strip().lower()
     if not mid:
@@ -159,7 +161,7 @@ def require_edit_capable_model(model: str) -> None:
         raise HomeAssistantError(
             f"Model '{model}' does not support image editing with a reference "
             "image. The default grok-imagine-image is generation-only; use "
-            "grok-imagine-image-2.0 or grok-imagine-image-quality."
+            "grok-imagine-image-2.0."
         )
 
 
@@ -266,7 +268,7 @@ def build_image_edit_body(
     if not model_supports_image_edit(model):
         raise HomeAssistantError(
             f"Model '{model}' does not support image editing with a reference "
-            "image. Use grok-imagine-image-2.0 or grok-imagine-image-quality."
+            "image. Use grok-imagine-image-2.0."
         )
 
     # Reuse generate kwargs for n / response_format / aspect_ratio / etc.
@@ -656,6 +658,7 @@ async def _record_usage(
     prompt_tokens: int,
     completion_tokens: int,
     service: str,
+    cached_tokens: int = 0,
 ) -> None:
     tracker = _usage_tracker(hass, entry_id)
     if tracker:
@@ -663,6 +666,7 @@ async def _record_usage(
             model=model,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
+            cached_tokens=cached_tokens,
             service=service,
         )
 
@@ -789,9 +793,10 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             {"role": "user", "content": content}  # type: ignore[typeddict-item]
         ]
 
+        cached_tok = 0
         try:
             if live_search and live_search != LIVE_SEARCH_OFF and not has_images:
-                text, p_tok, c_tok = await async_responses_completion(
+                text, p_tok, c_tok, cached_tok = await async_responses_completion(
                     client,
                     model=model,
                     messages=[{"role": "user", "content": call.data[CONF_PROMPT]}],
@@ -801,6 +806,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                     live_search=live_search,
                     show_citations=bool(show_citations),
                     reasoning_effort=reasoning_effort,
+                    **search_filters_from_options(dict(entry.options)),
                 )
             else:
                 response = await async_chat_completion(
@@ -814,7 +820,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                     user=call.context.user_id,
                 )
                 text = response.choices[0].message.content or ""
-                p_tok, c_tok = extract_usage(response)
+                p_tok, c_tok, cached_tok = extract_usage(response)
         except openai.OpenAIError as err:
             raise HomeAssistantError(f"Error generating content: {err}") from err
 
@@ -824,6 +830,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             model=model,
             prompt_tokens=p_tok,
             completion_tokens=c_tok,
+            cached_tokens=cached_tok,
             service="generate_content",
         )
         return {"text": text, "model": model, "prompt_tokens": p_tok, "completion_tokens": c_tok}
@@ -855,9 +862,10 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         if location:
             instructions = f"{instructions}\n\nUser home location context: {location}"
 
+        cached_tok = 0
         try:
             if live_search and live_search != LIVE_SEARCH_OFF:
-                text, p_tok, c_tok = await async_responses_completion(
+                text, p_tok, c_tok, cached_tok = await async_responses_completion(
                     client,
                     model=model,
                     messages=[{"role": "user", "content": input_data}],
@@ -868,6 +876,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                     live_search=live_search,
                     show_citations=bool(show_citations),
                     reasoning_effort=reasoning_effort,
+                    **search_filters_from_options(dict(entry.options)),
                 )
             else:
                 response = await async_chat_completion(
@@ -883,7 +892,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                     reasoning_effort=reasoning_effort,
                 )
                 text = response.choices[0].message.content or ""
-                p_tok, c_tok = extract_usage(response)
+                p_tok, c_tok, cached_tok = extract_usage(response)
         except openai.OpenAIError as err:
             raise HomeAssistantError(f"Error in ask service: {err}") from err
 
@@ -893,6 +902,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             model=model,
             prompt_tokens=p_tok,
             completion_tokens=c_tok,
+            cached_tokens=cached_tok,
             service="ask",
         )
         return {
@@ -969,7 +979,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 top_p=call.data.get(CONF_TOP_P),
             )
             text = response.choices[0].message.content or ""
-            p_tok, c_tok = extract_usage(response)
+            p_tok, c_tok, cached_tok = extract_usage(response)
         except openai.OpenAIError as err:
             raise HomeAssistantError(f"Error analyzing photo: {err}") from err
 
@@ -979,6 +989,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             model=model,
             prompt_tokens=p_tok,
             completion_tokens=c_tok,
+            cached_tokens=cached_tok,
             service="photo_analysis",
         )
         return {
@@ -1114,9 +1125,10 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         )
 
         live_search = call.data.get(CONF_LIVE_SEARCH, LIVE_SEARCH_OFF)
+        cached_tok = 0
         try:
             if live_search and live_search != LIVE_SEARCH_OFF:
-                text, p_tok, c_tok = await async_responses_completion(
+                text, p_tok, c_tok, cached_tok = await async_responses_completion(
                     client,
                     model=model,
                     messages=[{"role": "user", "content": user_payload}],
@@ -1124,6 +1136,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                     max_tokens=call.data.get(CONF_MAX_TOKENS, 500),
                     live_search=live_search,
                     show_citations=bool(call.data.get(CONF_SHOW_CITATIONS, False)),
+                    **search_filters_from_options(dict(entry.options)),
                 )
             else:
                 response = await async_chat_completion(
@@ -1137,7 +1150,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                     temperature=0.7,
                 )
                 text = response.choices[0].message.content or ""
-                p_tok, c_tok = extract_usage(response)
+                p_tok, c_tok, cached_tok = extract_usage(response)
         except openai.OpenAIError as err:
             raise HomeAssistantError(f"Error generating home briefing: {err}") from err
 
@@ -1147,6 +1160,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             model=model,
             prompt_tokens=p_tok,
             completion_tokens=c_tok,
+            cached_tokens=cached_tok,
             service="home_briefing",
         )
         return {

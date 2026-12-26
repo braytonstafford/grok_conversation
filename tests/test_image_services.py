@@ -780,7 +780,7 @@ async def test_generate_image_reference_rejects_unsupported_model(
         ),
         pytest.raises(
             HomeAssistantError,
-            match="grok-imagine-image-2.0 or grok-imagine-image-quality",
+            match="grok-imagine-image-2.0",
         ),
     ):
         await hass.services.async_call(

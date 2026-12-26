@@ -27,6 +27,7 @@ class UsageSnapshot:
 
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    cached_tokens: int = 0
     total_tokens: int = 0
     request_count: int = 0
     estimated_cost_usd: float = 0.0
@@ -40,6 +41,7 @@ class UsageSnapshot:
         return {
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
+            "cached_tokens": self.cached_tokens,
             "total_tokens": self.total_tokens,
             "request_count": self.request_count,
             "estimated_cost_usd": round(self.estimated_cost_usd, 6),
@@ -57,6 +59,7 @@ class UsageSnapshot:
         return cls(
             prompt_tokens=int(data.get("prompt_tokens", 0)),
             completion_tokens=int(data.get("completion_tokens", 0)),
+            cached_tokens=int(data.get("cached_tokens", 0)),
             total_tokens=int(data.get("total_tokens", 0)),
             request_count=int(data.get("request_count", 0)),
             estimated_cost_usd=float(data.get("estimated_cost_usd", 0.0)),
@@ -103,6 +106,7 @@ class UsageTracker:
         model: str,
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
+        cached_tokens: int = 0,
         service: str = "conversation",
         input_price_per_m: float = DEFAULT_INPUT_PRICE_PER_M,
         output_price_per_m: float = DEFAULT_OUTPUT_PRICE_PER_M,
@@ -110,6 +114,7 @@ class UsageTracker:
         """Record a completed API call."""
         prompt_tokens = max(int(prompt_tokens or 0), 0)
         completion_tokens = max(int(completion_tokens or 0), 0)
+        cached_tokens = max(int(cached_tokens or 0), 0)
         total = prompt_tokens + completion_tokens
         cost = (prompt_tokens / 1_000_000) * input_price_per_m + (
             completion_tokens / 1_000_000
@@ -118,6 +123,7 @@ class UsageTracker:
         snap = self.snapshot
         snap.prompt_tokens += prompt_tokens
         snap.completion_tokens += completion_tokens
+        snap.cached_tokens += cached_tokens
         snap.total_tokens += total
         snap.request_count += 1
         snap.estimated_cost_usd += cost
@@ -130,6 +136,7 @@ class UsageTracker:
             {
                 "prompt_tokens": 0,
                 "completion_tokens": 0,
+                "cached_tokens": 0,
                 "total_tokens": 0,
                 "request_count": 0,
                 "estimated_cost_usd": 0.0,
@@ -137,6 +144,9 @@ class UsageTracker:
         )
         model_bucket["prompt_tokens"] += prompt_tokens
         model_bucket["completion_tokens"] += completion_tokens
+        model_bucket["cached_tokens"] = int(model_bucket.get("cached_tokens", 0)) + (
+            cached_tokens
+        )
         model_bucket["total_tokens"] += total
         model_bucket["request_count"] += 1
         model_bucket["estimated_cost_usd"] = round(
@@ -148,6 +158,7 @@ class UsageTracker:
             {
                 "prompt_tokens": 0,
                 "completion_tokens": 0,
+                "cached_tokens": 0,
                 "total_tokens": 0,
                 "request_count": 0,
                 "estimated_cost_usd": 0.0,
@@ -155,6 +166,9 @@ class UsageTracker:
         )
         svc_bucket["prompt_tokens"] += prompt_tokens
         svc_bucket["completion_tokens"] += completion_tokens
+        svc_bucket["cached_tokens"] = int(svc_bucket.get("cached_tokens", 0)) + (
+            cached_tokens
+        )
         svc_bucket["total_tokens"] += total
         svc_bucket["request_count"] += 1
         svc_bucket["estimated_cost_usd"] = round(

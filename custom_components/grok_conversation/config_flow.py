@@ -50,6 +50,12 @@ from .const import (
     CONF_PROMPT,
     CONF_REASONING_EFFORT,
     CONF_RECOMMENDED,
+    CONF_SEARCH_ALLOWED_DOMAINS,
+    CONF_SEARCH_ALLOWED_X_HANDLES,
+    CONF_SEARCH_EXCLUDED_DOMAINS,
+    CONF_SEARCH_EXCLUDED_X_HANDLES,
+    CONF_SEARCH_FROM_DATE,
+    CONF_SEARCH_TO_DATE,
     CONF_SEND_USER_NAME,
     CONF_SHOW_CITATIONS,
     CONF_TEMPERATURE,
@@ -75,6 +81,12 @@ from .const import (
     RECOMMENDED_LIVE_SEARCH,
     RECOMMENDED_MAX_TOKENS,
     RECOMMENDED_REASONING_EFFORT,
+    RECOMMENDED_SEARCH_ALLOWED_DOMAINS,
+    RECOMMENDED_SEARCH_ALLOWED_X_HANDLES,
+    RECOMMENDED_SEARCH_EXCLUDED_DOMAINS,
+    RECOMMENDED_SEARCH_EXCLUDED_X_HANDLES,
+    RECOMMENDED_SEARCH_FROM_DATE,
+    RECOMMENDED_SEARCH_TO_DATE,
     RECOMMENDED_SEND_USER_NAME,
     RECOMMENDED_SHOW_CITATIONS,
     RECOMMENDED_TEMPERATURE,
@@ -87,17 +99,27 @@ from .const import (
     UNSUPPORTED_MODELS,
     effective_model_choice,
 )
-from .api_helpers import async_list_chat_models, is_chat_model_id
+from .api_helpers import (
+    async_list_chat_models,
+    is_chat_model_id,
+    normalize_search_date,
+)
 from .voice_const import (
     CONF_ENABLE_STT,
     CONF_ENABLE_TTS,
+    CONF_STT_FILLER_WORDS,
+    CONF_STT_KEYTERMS,
     CONF_STT_LANGUAGE,
+    CONF_STT_VAD_THRESHOLD,
     CONF_TTS_LANGUAGE,
     CONF_TTS_SPEED,
     CONF_TTS_VOICE,
     RECOMMENDED_ENABLE_STT,
     RECOMMENDED_ENABLE_TTS,
+    RECOMMENDED_STT_FILLER_WORDS,
+    RECOMMENDED_STT_KEYTERMS,
     RECOMMENDED_STT_LANGUAGE,
+    RECOMMENDED_STT_VAD_THRESHOLD,
     RECOMMENDED_TTS_LANGUAGE,
     RECOMMENDED_TTS_SPEED,
     RECOMMENDED_TTS_VOICE,
@@ -135,6 +157,15 @@ RECOMMENDED_OPTIONS = {
     CONF_TTS_LANGUAGE: RECOMMENDED_TTS_LANGUAGE,
     CONF_TTS_SPEED: RECOMMENDED_TTS_SPEED,
     CONF_STT_LANGUAGE: RECOMMENDED_STT_LANGUAGE,
+    CONF_STT_KEYTERMS: RECOMMENDED_STT_KEYTERMS,
+    CONF_STT_FILLER_WORDS: RECOMMENDED_STT_FILLER_WORDS,
+    CONF_STT_VAD_THRESHOLD: RECOMMENDED_STT_VAD_THRESHOLD,
+    CONF_SEARCH_ALLOWED_DOMAINS: RECOMMENDED_SEARCH_ALLOWED_DOMAINS,
+    CONF_SEARCH_EXCLUDED_DOMAINS: RECOMMENDED_SEARCH_EXCLUDED_DOMAINS,
+    CONF_SEARCH_ALLOWED_X_HANDLES: RECOMMENDED_SEARCH_ALLOWED_X_HANDLES,
+    CONF_SEARCH_EXCLUDED_X_HANDLES: RECOMMENDED_SEARCH_EXCLUDED_X_HANDLES,
+    CONF_SEARCH_FROM_DATE: RECOMMENDED_SEARCH_FROM_DATE,
+    CONF_SEARCH_TO_DATE: RECOMMENDED_SEARCH_TO_DATE,
 }
 
 
@@ -409,6 +440,27 @@ class OpenAIOptionsFlow(OptionsFlow):
                 ):
                     errors[CONF_VISION_MODEL] = "model_not_supported"
 
+                # X search date range: real calendar days; from must not be after to
+                raw_from = str(
+                    user_input.get(CONF_SEARCH_FROM_DATE, "") or ""
+                ).strip()
+                raw_to = str(user_input.get(CONF_SEARCH_TO_DATE, "") or "").strip()
+                norm_from = normalize_search_date(raw_from) if raw_from else None
+                norm_to = normalize_search_date(raw_to) if raw_to else None
+                if raw_from and norm_from is None:
+                    errors[CONF_SEARCH_FROM_DATE] = "search_date_invalid"
+                if raw_to and norm_to is None:
+                    errors[CONF_SEARCH_TO_DATE] = "search_date_invalid"
+                if (
+                    norm_from
+                    and norm_to
+                    and CONF_SEARCH_FROM_DATE not in errors
+                    and CONF_SEARCH_TO_DATE not in errors
+                    and norm_from > norm_to
+                ):
+                    errors[CONF_SEARCH_FROM_DATE] = "search_date_range_invalid"
+                    errors[CONF_SEARCH_TO_DATE] = "search_date_range_invalid"
+
                 if not errors:
                     return self.async_create_entry(title="", data=user_input)
             else:
@@ -565,6 +617,70 @@ def openai_config_option_schema(
             )
         ),
         vol.Optional(
+            CONF_SEARCH_ALLOWED_DOMAINS,
+            description={
+                "suggested_value": options.get(
+                    CONF_SEARCH_ALLOWED_DOMAINS, RECOMMENDED_SEARCH_ALLOWED_DOMAINS
+                )
+            },
+            default=options.get(
+                CONF_SEARCH_ALLOWED_DOMAINS, RECOMMENDED_SEARCH_ALLOWED_DOMAINS
+            ),
+        ): TextSelector(TextSelectorConfig(multiline=True)),
+        vol.Optional(
+            CONF_SEARCH_EXCLUDED_DOMAINS,
+            description={
+                "suggested_value": options.get(
+                    CONF_SEARCH_EXCLUDED_DOMAINS, RECOMMENDED_SEARCH_EXCLUDED_DOMAINS
+                )
+            },
+            default=options.get(
+                CONF_SEARCH_EXCLUDED_DOMAINS, RECOMMENDED_SEARCH_EXCLUDED_DOMAINS
+            ),
+        ): TextSelector(TextSelectorConfig(multiline=True)),
+        vol.Optional(
+            CONF_SEARCH_ALLOWED_X_HANDLES,
+            description={
+                "suggested_value": options.get(
+                    CONF_SEARCH_ALLOWED_X_HANDLES,
+                    RECOMMENDED_SEARCH_ALLOWED_X_HANDLES,
+                )
+            },
+            default=options.get(
+                CONF_SEARCH_ALLOWED_X_HANDLES, RECOMMENDED_SEARCH_ALLOWED_X_HANDLES
+            ),
+        ): TextSelector(TextSelectorConfig(multiline=True)),
+        vol.Optional(
+            CONF_SEARCH_EXCLUDED_X_HANDLES,
+            description={
+                "suggested_value": options.get(
+                    CONF_SEARCH_EXCLUDED_X_HANDLES,
+                    RECOMMENDED_SEARCH_EXCLUDED_X_HANDLES,
+                )
+            },
+            default=options.get(
+                CONF_SEARCH_EXCLUDED_X_HANDLES, RECOMMENDED_SEARCH_EXCLUDED_X_HANDLES
+            ),
+        ): TextSelector(TextSelectorConfig(multiline=True)),
+        vol.Optional(
+            CONF_SEARCH_FROM_DATE,
+            description={
+                "suggested_value": options.get(
+                    CONF_SEARCH_FROM_DATE, RECOMMENDED_SEARCH_FROM_DATE
+                )
+            },
+            default=options.get(CONF_SEARCH_FROM_DATE, RECOMMENDED_SEARCH_FROM_DATE),
+        ): TextSelector(TextSelectorConfig(type="text")),
+        vol.Optional(
+            CONF_SEARCH_TO_DATE,
+            description={
+                "suggested_value": options.get(
+                    CONF_SEARCH_TO_DATE, RECOMMENDED_SEARCH_TO_DATE
+                )
+            },
+            default=options.get(CONF_SEARCH_TO_DATE, RECOMMENDED_SEARCH_TO_DATE),
+        ): TextSelector(TextSelectorConfig(type="text")),
+        vol.Optional(
             CONF_SHOW_CITATIONS,
             description={
                 "suggested_value": options.get(
@@ -692,6 +808,35 @@ def openai_config_option_schema(
                 mode=SelectSelectorMode.DROPDOWN,
             )
         ),
+        vol.Optional(
+            CONF_STT_KEYTERMS,
+            description={
+                "suggested_value": options.get(
+                    CONF_STT_KEYTERMS, RECOMMENDED_STT_KEYTERMS
+                )
+            },
+            default=options.get(CONF_STT_KEYTERMS, RECOMMENDED_STT_KEYTERMS),
+        ): TextSelector(TextSelectorConfig(multiline=True)),
+        vol.Optional(
+            CONF_STT_FILLER_WORDS,
+            description={
+                "suggested_value": options.get(
+                    CONF_STT_FILLER_WORDS, RECOMMENDED_STT_FILLER_WORDS
+                )
+            },
+            default=options.get(CONF_STT_FILLER_WORDS, RECOMMENDED_STT_FILLER_WORDS),
+        ): bool,
+        vol.Optional(
+            CONF_STT_VAD_THRESHOLD,
+            description={
+                "suggested_value": options.get(
+                    CONF_STT_VAD_THRESHOLD, RECOMMENDED_STT_VAD_THRESHOLD
+                )
+            },
+            default=options.get(
+                CONF_STT_VAD_THRESHOLD, RECOMMENDED_STT_VAD_THRESHOLD
+            ),
+        ): NumberSelector(NumberSelectorConfig(min=0, max=1, step=0.05)),
         vol.Required(
             CONF_RECOMMENDED, default=options.get(CONF_RECOMMENDED, True)
         ): bool,

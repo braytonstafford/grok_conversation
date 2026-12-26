@@ -20,6 +20,7 @@ from .api_helpers import (
     async_responses_completion,
     looks_like_search_query,
     looks_like_simple_query,
+    search_filters_from_options,
     should_use_live_search,
 )
 from .const import (
@@ -543,7 +544,8 @@ class OpenAIConversationEntity(
                 m for m in messages if m.get("role") != "system"
             ]
             try:
-                text, p_tok, c_tok = await async_responses_completion(
+                search_filters = search_filters_from_options(options)
+                text, p_tok, c_tok, cached_tok = await async_responses_completion(
                     client,
                     model=model,
                     messages=search_messages,  # type: ignore[arg-type]
@@ -556,10 +558,16 @@ class OpenAIConversationEntity(
                     live_search=live_search,
                     show_citations=show_citations_effective,
                     reasoning_effort=options.get(CONF_REASONING_EFFORT),
+                    prompt_cache_key=chat_log.conversation_id,
+                    **search_filters,
                 )
                 text = _strip_json_from_response(text)
                 await self._record_usage(
-                    model, p_tok, c_tok, service="conversation"
+                    model,
+                    p_tok,
+                    c_tok,
+                    service="conversation",
+                    cached_tokens=cached_tok,
                 )
 
                 if text and not ha_tools_available:
