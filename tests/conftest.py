@@ -44,6 +44,10 @@ def mock_openai_client():
     )
     client.chat.completions.create = AsyncMock()
     client.responses.create = AsyncMock()
+    client.files = MagicMock()
+    client.files.create = AsyncMock(
+        return_value=MagicMock(id="file_test_uploaded", bytes=12, filename="doc.pdf")
+    )
     return client
 
 

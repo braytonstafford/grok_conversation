@@ -34,6 +34,7 @@ from .api_helpers import (
     async_chat_completion,
     async_chat_completion_stream,
     async_responses_create,
+    async_upload_file_for_chat,
     build_live_search_tools,
     chat_messages_to_responses_input,
     chat_tool_to_responses_function,
@@ -42,9 +43,13 @@ from .api_helpers import (
     extract_responses_text,
     extract_usage,
     format_citations,
+    is_document_attachment_mime,
+    normalize_attachment_mime,
     responses_output_to_input_items,
+    sniff_pdf_bytes,
 )
 from .const import (
+    CHAT_IMAGE_MAX_BYTES,
     CONF_BUDGET_WARN_USD,
     CONF_CHAT_MODEL,
     CONF_FALLBACK_MODEL,
@@ -53,6 +58,9 @@ from .const import (
     CONF_TEMPERATURE,
     CONF_TOP_P,
     CONF_VISION_MODEL,
+    DOCUMENT_MAX_BYTES,
+    DOCUMENT_MAX_FILES,
+    DOCUMENT_MAX_TOTAL_BYTES,
     DOMAIN,
     LIVE_SEARCH_OFF,
     LOGGER,
@@ -71,6 +79,15 @@ from .usage import UsageTracker
 
 # Max number of back and forth with the LLM to generate a response
 MAX_TOOL_ITERATIONS = 10
+
+
+@dataclass
+class PreparedAttachments:
+    """Attachments prepared for Chat Completions and/or Responses."""
+
+    parts: list[dict[str, Any]]
+    has_images: bool = False
+    has_documents: bool = False
 
 
 @dataclass
@@ -752,48 +769,142 @@ class GrokBaseLLMEntity(Entity):
                     },
                 )
 
-    async def _async_prepare_attachment_parts(
+    async def _async_prepare_attachments(
         self,
         attachments: list[Any],
-    ) -> list[dict[str, Any]]:
-        """Read image attachments off the event loop as base64 image_url parts."""
+        client: Any,
+    ) -> PreparedAttachments:
+        """Prepare image + document attachments for the LLM.
+
+        Images stay as Chat Completions ``image_url`` data URIs (also remapped
+        to ``input_image`` on the Responses path). Documents are uploaded to
+        the xAI Files API and attached as Responses ``input_file`` + ``file_id``
+        (xAI does not accept inline PDF bytes on chat).
+        """
         from . import encode_file
 
-        files: list[tuple[Path, str | None]] = []
-        for attachment in attachments:
-            mime = getattr(attachment, "mime_type", None) or ""
-            path = getattr(attachment, "path", None)
-            if not mime.startswith("image/"):
-                raise HomeAssistantError(
-                    "Only images are supported by the xAI API"
-                )
-            if path is None:
-                raise HomeAssistantError("Attachment path is missing")
-            files.append((Path(path), mime))
+        if not attachments:
+            return PreparedAttachments(parts=[])
 
-        def _read() -> list[dict[str, Any]]:
-            parts: list[dict[str, Any]] = []
-            for path, mime_type in files:
-                if not path.exists():
-                    raise HomeAssistantError(f"`{path}` does not exist")
-                encoded_mime, b64 = encode_file(str(path))
-                use_mime = mime_type or encoded_mime
-                if "image/" not in use_mime:
-                    raise HomeAssistantError(
-                        "Only images are supported by the xAI API"
-                    )
-                parts.append(
-                    {
+        # Reject excess documents before any Files API upload.
+        doc_candidates = 0
+        for attachment in attachments:
+            mime = normalize_attachment_mime(getattr(attachment, "mime_type", None))
+            path_raw = getattr(attachment, "path", None)
+            path = Path(path_raw) if path_raw is not None else None
+            if mime.startswith("image/"):
+                continue
+            if is_document_attachment_mime(mime, path):
+                doc_candidates += 1
+        if doc_candidates > DOCUMENT_MAX_FILES:
+            raise HomeAssistantError(
+                f"At most {DOCUMENT_MAX_FILES} document attachments "
+                "are supported per turn"
+            )
+
+        parts: list[dict[str, Any]] = []
+        has_images = False
+        has_documents = False
+        doc_total = 0
+
+        for attachment in attachments:
+            mime = normalize_attachment_mime(getattr(attachment, "mime_type", None))
+            path_raw = getattr(attachment, "path", None)
+            if path_raw is None:
+                raise HomeAssistantError("Attachment path is missing")
+            path = Path(path_raw)
+            name = path.name
+
+            if mime.startswith("image/") or (
+                not mime and path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+            ):
+                def _read_image(
+                    p: Path = path, declared: str = mime
+                ) -> dict[str, Any]:
+                    if not p.exists():
+                        raise HomeAssistantError(f"`{p}` does not exist")
+                    size = p.stat().st_size
+                    if size == 0:
+                        raise HomeAssistantError(f"Image `{p.name}` is empty")
+                    if size > CHAT_IMAGE_MAX_BYTES:
+                        raise HomeAssistantError(
+                            f"Image `{p.name}` is {size} bytes; limit is "
+                            f"{CHAT_IMAGE_MAX_BYTES} bytes (25 MB)"
+                        )
+                    encoded_mime, b64 = encode_file(str(p))
+                    use_mime = declared or encoded_mime
+                    if not str(use_mime).startswith("image/"):
+                        raise HomeAssistantError(
+                            f"Attachment `{p.name}` is not an image "
+                            f"(got {use_mime or 'unknown'})"
+                        )
+                    return {
                         "type": "image_url",
                         "image_url": {
                             "url": f"data:{use_mime};base64,{b64}",
                             "detail": "auto",
                         },
                     }
-                )
-            return parts
 
-        return await self.hass.async_add_executor_job(_read)
+                parts.append(await self.hass.async_add_executor_job(_read_image))
+                has_images = True
+                continue
+
+            if is_document_attachment_mime(mime, path):
+
+                def _stat_doc(p: Path = path) -> int:
+                    if not p.exists():
+                        raise HomeAssistantError(f"`{p}` does not exist")
+                    size = p.stat().st_size
+                    if size == 0:
+                        raise HomeAssistantError(f"Document `{p.name}` is empty")
+                    if size > DOCUMENT_MAX_BYTES:
+                        raise HomeAssistantError(
+                            f"Document `{p.name}` is {size} bytes; limit is "
+                            f"{DOCUMENT_MAX_BYTES} bytes (50 MB)"
+                        )
+                    return size
+
+                size = await self.hass.async_add_executor_job(_stat_doc)
+                doc_total += size
+                if doc_total > DOCUMENT_MAX_TOTAL_BYTES:
+                    raise HomeAssistantError(
+                        "Document attachments total "
+                        f"{doc_total} bytes; limit is "
+                        f"{DOCUMENT_MAX_TOTAL_BYTES} bytes (100 MB)"
+                    )
+
+                # PDF magic-byte check when declared as PDF (or .pdf suffix).
+                if mime == "application/pdf" or path.suffix.lower() == ".pdf":
+
+                    def _check_pdf(p: Path = path) -> None:
+                        header = p.read_bytes()[:8]
+                        if not sniff_pdf_bytes(header):
+                            raise HomeAssistantError(
+                                f"Document `{p.name}` is not a valid PDF "
+                                "(missing %PDF header)"
+                            )
+
+                    await self.hass.async_add_executor_job(_check_pdf)
+
+                file_id = await async_upload_file_for_chat(
+                    client, path, filename=name, max_bytes=DOCUMENT_MAX_BYTES
+                )
+                parts.append({"type": "input_file", "file_id": file_id})
+                has_documents = True
+                continue
+
+            raise HomeAssistantError(
+                "Only images and documents (PDF, text, code, CSV, JSON, …) "
+                f"are supported by the xAI API; `{name}` "
+                f"({mime or 'unknown type'}) is not supported"
+            )
+
+        return PreparedAttachments(
+            parts=parts,
+            has_images=has_images,
+            has_documents=has_documents,
+        )
 
     def _messages_from_chat_log(
         self,
@@ -899,35 +1010,56 @@ class GrokBaseLLMEntity(Entity):
         client = self.entry.runtime_data
 
         attachment_parts: list[dict[str, Any]] | None = None
+        has_documents = False
         last_content = chat_log.content[-1] if chat_log.content else None
         if (
             isinstance(last_content, conversation.UserContent)
             and last_content.attachments
         ):
-            attachment_parts = await self._async_prepare_attachment_parts(
-                list(last_content.attachments)
+            prepared = await self._async_prepare_attachments(
+                list(last_content.attachments),
+                client,
             )
-            active_model = resolve_vision_model(opts, active_model)
+            attachment_parts = prepared.parts or None
+            has_documents = prepared.has_documents
+            # Images need a vision-capable model; document-only turns keep
+            # the configured chat model (agentic file search).
+            if prepared.has_images:
+                active_model = resolve_vision_model(opts, active_model)
 
         response_format: dict[str, Any] | None = None
+        responses_text: dict[str, Any] | None = None
         if structure is not None:
             name = slugify(structure_name or "response")
+            schema = format_structured_output(structure, chat_log.llm_api)
             response_format = {
                 "type": "json_schema",
                 "json_schema": {
                     "name": name,
-                    "schema": format_structured_output(structure, chat_log.llm_api),
+                    "schema": schema,
                     "strict": True,
                 },
+            }
+            # Responses API uses text.format instead of response_format.
+            responses_text = {
+                "format": {
+                    "type": "json_schema",
+                    "name": name,
+                    "schema": schema,
+                    "strict": True,
+                }
             }
 
         use_inline = bool(
             inline_live_search
             and str(inline_live_search).strip().lower() not in ("", LIVE_SEARCH_OFF)
         )
-        # Structured AI Task output stays on Chat Completions.
-        if use_inline and response_format is not None:
-            use_inline = False
+        # Documents require Responses (input_file + file_id). Images alone
+        # stay on Chat Completions. Structured output without documents also
+        # stays on Chat Completions.
+        use_responses = use_inline or has_documents
+        if use_responses and response_format is not None and not has_documents:
+            use_responses = False
 
         models_to_try = [active_model]
         raw_fb = (
@@ -953,7 +1085,7 @@ class GrokBaseLLMEntity(Entity):
             )
             content_checkpoint = len(chat_log.content)
             try:
-                if use_inline:
+                if use_responses:
                     await self._async_responses_inline_search_loop(
                         chat_log=chat_log,
                         messages=attempt_messages,
@@ -962,11 +1094,17 @@ class GrokBaseLLMEntity(Entity):
                         client=client,
                         agent_id=agent,
                         service=service,
-                        live_search=str(inline_live_search),
+                        live_search=(
+                            str(inline_live_search)
+                            if use_inline
+                            else LIVE_SEARCH_OFF
+                        ),
                         show_citations=show_citations,
                         search_filters=search_filters or {},
                         attachment_parts=attachment_parts,
                         max_iterations=max_iterations,
+                        text=responses_text if has_documents else None,
+                        skip_json_strip=structure is not None,
                     )
                 else:
                     await self._async_tool_loop(
@@ -1064,12 +1202,17 @@ class GrokBaseLLMEntity(Entity):
         search_filters: dict[str, Any],
         attachment_parts: list[dict[str, Any]] | None,
         max_iterations: int,
+        text: dict[str, Any] | None = None,
+        skip_json_strip: bool = False,
     ) -> None:
         """Responses loop with web_search/x_search + HA function tools.
 
         Server-side search tools run inside xAI. Client-side ``function_call``
         items execute through the HA LLM API, then continue via
         ``previous_response_id`` + ``function_call_output``.
+
+        Also used for document attachments (``input_file`` + ``file_id``) when
+        Live Search is off — xAI file chat is Responses-only.
 
         Final assistant text is delivered via the Assist delta stream so the
         UI is not blank while waiting for a bulk content write. If the
@@ -1100,6 +1243,11 @@ class GrokBaseLLMEntity(Entity):
                                     *attachment_parts,
                                 ],
                             }
+                        elif isinstance(content, list):
+                            request_messages[i] = {
+                                **request_messages[i],
+                                "content": [*content, *attachment_parts],
+                            }
                         break
 
         search_tools = build_live_search_tools(live_search, **search_filters)
@@ -1128,6 +1276,17 @@ class GrokBaseLLMEntity(Entity):
 
         for _iteration in range(max_iterations):
             try:
+                # After tool results with structured output, drop tools so the
+                # model emits the JSON answer (mirrors Chat Completions).
+                use_tools = tools
+                use_text = text if previous_response_id is None or not tools else text
+                if (
+                    text is not None
+                    and chat_log.content
+                    and getattr(chat_log.content[-1], "role", None) == "tool_result"
+                ):
+                    use_tools = None
+
                 response = await async_responses_create(
                     client,
                     model=model,
@@ -1138,10 +1297,11 @@ class GrokBaseLLMEntity(Entity):
                         CONF_TEMPERATURE, RECOMMENDED_TEMPERATURE
                     ),
                     top_p=options.get(CONF_TOP_P, RECOMMENDED_TOP_P),
-                    tools=tools,
+                    tools=use_tools,
                     reasoning_effort=options.get(CONF_REASONING_EFFORT),
                     prompt_cache_key=chat_log.conversation_id,
                     previous_response_id=previous_response_id,
+                    text=use_text,
                 )
             except openai.OpenAIError:
                 raise

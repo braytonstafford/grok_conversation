@@ -14,15 +14,12 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util.json import json_loads
 
 from .const import (
-    CONF_CHAT_MODEL,
     CONF_IMAGE_MODEL,
     CONF_PROMPT,
     LOGGER,
-    RECOMMENDED_CHAT_MODEL,
     RECOMMENDED_IMAGE_GENERATION_MODEL,
-    remap_retired_chat_model,
 )
-from .entity import GrokBaseLLMEntity, model_supports_vision
+from .entity import GrokBaseLLMEntity
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigSubentry
@@ -66,14 +63,11 @@ class GrokAITaskEntity(ai_task.AITaskEntity, GrokBaseLLMEntity):
             ai_task.AITaskEntityFeature, "GENERATE_IMAGE", None
         )
 
-        chat_model = remap_retired_chat_model(
-            subentry.data.get(CONF_CHAT_MODEL),
-            RECOMMENDED_CHAT_MODEL,
-        )
-        # Attachments for generate_data (vision) and generate_image (edits).
-        if support_attachments is not None and (
-            model_supports_vision(str(chat_model)) or generate_image is not None
-        ):
+        # Attachments: images (vision Chat Completions) + documents (PDF/text
+        # via Files API → Responses input_file), and generate_image edit refs.
+        # Always advertise when HA defines the feature — document turns do not
+        # require a vision-capable chat model.
+        if support_attachments is not None:
             features |= support_attachments
         if generate_image is not None:
             features |= generate_image

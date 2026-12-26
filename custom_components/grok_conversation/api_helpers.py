@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from datetime import date
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import openai
+from homeassistant.exceptions import HomeAssistantError
 
 from .const import (
     CONF_SEARCH_ALLOWED_DOMAINS,
@@ -17,6 +20,10 @@ from .const import (
     CONF_SEARCH_EXCLUDED_X_HANDLES,
     CONF_SEARCH_FROM_DATE,
     CONF_SEARCH_TO_DATE,
+    DOCUMENT_ATTACHMENT_EXTENSIONS,
+    DOCUMENT_ATTACHMENT_MIME_TYPES,
+    DOCUMENT_MAX_BYTES,
+    DOCUMENT_UPLOAD_EXPIRES_SECONDS,
     LIVE_SEARCH_FULL,
     LIVE_SEARCH_OFF,
     LIVE_SEARCH_STRATEGY_INLINE,
@@ -321,6 +328,74 @@ def chat_tool_to_responses_function(tool: dict[str, Any]) -> dict[str, Any]:
     return tool
 
 
+def normalize_attachment_mime(mime_type: str | None) -> str:
+    """Normalize a declared attachment MIME (strip params, lowercase)."""
+    mime = (mime_type or "").partition(";")[0].strip().lower()
+    if mime == "image/jpg":
+        return "image/jpeg"
+    if mime in {"text/x-markdown", "text/x-web-markdown"}:
+        return "text/markdown"
+    return mime
+
+
+def is_document_attachment_mime(mime_type: str | None, path: Path | None = None) -> bool:
+    """Return True when MIME/extension is an allowed document attachment."""
+    mime = normalize_attachment_mime(mime_type)
+    if mime in DOCUMENT_ATTACHMENT_MIME_TYPES:
+        return True
+    if mime.startswith("text/"):
+        return True
+    if path is not None and path.suffix.lower() in DOCUMENT_ATTACHMENT_EXTENSIONS:
+        return True
+    return False
+
+
+def sniff_pdf_bytes(data: bytes) -> bool:
+    """Return True when ``data`` starts with a PDF magic header."""
+    return data.startswith(b"%PDF")
+
+
+def content_parts_to_responses(
+    parts: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Remap Chat Completions content parts to Responses input_* shapes.
+
+    ``image_url`` → ``input_image``, ``text`` → ``input_text``, ``input_file``
+    (and already-Responses parts) pass through.
+    """
+    out: list[dict[str, Any]] = []
+    for part in parts:
+        if not isinstance(part, dict):
+            continue
+        ptype = part.get("type")
+        if ptype in ("input_file", "input_image", "input_text"):
+            out.append(dict(part))
+            continue
+        if ptype == "text":
+            out.append({"type": "input_text", "text": str(part.get("text") or "")})
+            continue
+        if ptype == "image_url":
+            image = part.get("image_url")
+            url = ""
+            detail = "auto"
+            if isinstance(image, dict):
+                url = str(image.get("url") or "")
+                detail = str(image.get("detail") or "auto")
+            elif isinstance(image, str):
+                url = image
+            out.append(
+                {
+                    "type": "input_image",
+                    "image_url": url,
+                    "detail": detail,
+                }
+            )
+            continue
+        # Unknown part — keep best-effort so callers can debug upstream.
+        out.append(dict(part))
+    return out
+
+
 def chat_messages_to_responses_input(
     messages: list[dict[str, Any]],
     *,
@@ -370,11 +445,72 @@ def chat_messages_to_responses_input(
         if role not in ("user", "assistant"):
             continue
         if isinstance(content, list):
-            input_items.append({"role": role, "content": content})
+            input_items.append(
+                {"role": role, "content": content_parts_to_responses(content)}
+            )
         else:
             input_items.append({"role": role, "content": str(content or "")})
     instructions = "\n\n".join(sys_parts) if sys_parts else None
     return input_items, instructions
+
+
+async def async_upload_file_for_chat(
+    client: Any,
+    path: Path,
+    *,
+    filename: str | None = None,
+    max_bytes: int = DOCUMENT_MAX_BYTES,
+) -> str:
+    """Upload a local file to xAI Files API; return ``file_id``.
+
+    Local HA media cannot be referenced by public URL, so document
+    attachments must be uploaded before ``input_file`` can reference them.
+    Files auto-expire after ``DOCUMENT_UPLOAD_EXPIRES_SECONDS``.
+    """
+    if not path.exists():
+        raise HomeAssistantError(f"`{path}` does not exist")
+    size = path.stat().st_size
+    if size == 0:
+        raise HomeAssistantError(f"Document `{path.name}` is empty")
+    if size > max_bytes:
+        raise HomeAssistantError(
+            f"Document `{path.name}` is {size} bytes; limit is "
+            f"{max_bytes} bytes (50 MB)"
+        )
+
+    name = filename or path.name
+    data = await asyncio.to_thread(path.read_bytes)
+    create_kwargs: dict[str, Any] = {
+        "file": (name, data),
+        "purpose": "user_data",
+        "expires_after": {
+            "anchor": "created_at",
+            "seconds": DOCUMENT_UPLOAD_EXPIRES_SECONDS,
+        },
+    }
+    try:
+        uploaded = await client.files.create(**create_kwargs)
+    except TypeError:
+        # Older openai SDKs (HA 2026.7 / openai 2.21) may omit expires_after.
+        create_kwargs.pop("expires_after", None)
+        try:
+            uploaded = await client.files.create(**create_kwargs)
+        except openai.OpenAIError as err:
+            raise HomeAssistantError(
+                f"Failed to upload document `{name}` to xAI: {err}"
+            ) from err
+    except openai.OpenAIError as err:
+        raise HomeAssistantError(
+            f"Failed to upload document `{name}` to xAI: {err}"
+        ) from err
+
+    file_id = getattr(uploaded, "id", None)
+    if not file_id:
+        raise HomeAssistantError(
+            f"xAI file upload for `{name}` returned no file id"
+        )
+    LOGGER.debug("Uploaded document %s as %s (%s bytes)", name, file_id, size)
+    return str(file_id)
 
 
 def extract_responses_function_calls(response: Any) -> list[dict[str, str]]:
@@ -896,6 +1032,7 @@ def _responses_create_args(
     reasoning_effort: str | None = None,
     prompt_cache_key: str | None = None,
     previous_response_id: str | None = None,
+    text: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build kwargs for ``client.responses.create``."""
     args: dict[str, Any] = {
@@ -914,6 +1051,8 @@ def _responses_create_args(
         args["tools"] = tools
     if previous_response_id:
         args["previous_response_id"] = previous_response_id
+    if text:
+        args["text"] = text
     if _should_send_reasoning_effort(model, reasoning_effort):
         args["reasoning"] = {
             "effort": str(reasoning_effort).strip().lower(),
@@ -935,6 +1074,7 @@ async def async_responses_create(
     reasoning_effort: str | None = None,
     prompt_cache_key: str | None = None,
     previous_response_id: str | None = None,
+    text: dict[str, Any] | None = None,
 ) -> Any:
     """Call ``responses.create`` and return the raw response object."""
     args = _responses_create_args(
@@ -948,6 +1088,7 @@ async def async_responses_create(
         reasoning_effort=reasoning_effort,
         prompt_cache_key=prompt_cache_key,
         previous_response_id=previous_response_id,
+        text=text,
     )
     LOGGER.debug(
         "responses.create model=%s tools=%s prev=%s cache_key=%s",

@@ -63,6 +63,30 @@ def _completion_response(text: str, *, tool_calls=None):
     return result
 
 
+def _responses_like(text: str):
+    """Build a minimal Responses API-like object with output text."""
+    part = MagicMock()
+    part.type = "output_text"
+    part.text = text
+    msg = MagicMock()
+    msg.type = "message"
+    msg.content = [part]
+    usage = MagicMock()
+    usage.input_tokens = 12
+    usage.output_tokens = 4
+    usage.prompt_tokens = None
+    usage.completion_tokens = None
+    usage.input_tokens_details = MagicMock(cached_tokens=0)
+    usage.prompt_tokens_details = None
+    response = MagicMock()
+    response.id = "resp_doc_1"
+    response.output = [msg]
+    response.output_text = text
+    response.citations = None
+    response.usage = usage
+    return response
+
+
 @pytest.fixture
 def ai_task_entity_id(hass: HomeAssistant, mock_config_entry: MockConfigEntry) -> str:
     """Return the AI Task entity id created for the default subentry."""
@@ -332,29 +356,36 @@ async def test_generate_data_image_attachment(
     assert any(part.get("type") == "image_url" for part in user_msg["content"])
 
 
-async def test_generate_data_non_image_attachment(
+async def test_generate_data_pdf_attachment(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
     mock_openai_client: MagicMock,
     ai_task_entity_id: str,
     tmp_path: Path,
 ) -> None:
-    """Non-image attachments raise HomeAssistantError."""
+    """PDF attachments upload to Files API and go out as Responses input_file."""
     pdf_path = tmp_path / "notes.pdf"
-    pdf_path.write_bytes(b"%PDF-fake")
+    pdf_path.write_bytes(b"%PDF-1.4\n%fake pdf content for test")
 
-    with (
-        patch(
-            "homeassistant.components.media_source.async_resolve_media",
-            return_value=MagicMock(
-                url="http://example.com/notes.pdf",
-                mime_type="application/pdf",
-                path=pdf_path,
-            ),
+    mock_openai_client.files.create = AsyncMock(
+        return_value=MagicMock(id="file_pdf_1", bytes=pdf_path.stat().st_size)
+    )
+    mock_openai_client.responses.create = AsyncMock(
+        return_value=_responses_like("Summary of the PDF.")
+    )
+    mock_openai_client.chat.completions.create = AsyncMock(
+        side_effect=AssertionError("PDF turns must use Responses, not Chat Completions")
+    )
+
+    with patch(
+        "homeassistant.components.media_source.async_resolve_media",
+        return_value=MagicMock(
+            url="http://example.com/notes.pdf",
+            mime_type="application/pdf",
+            path=pdf_path,
         ),
-        pytest.raises(HomeAssistantError, match="Only images are supported"),
     ):
-        await ai_task.async_generate_data(
+        result = await ai_task.async_generate_data(
             hass,
             task_name="Docs",
             entity_id=ai_task_entity_id,
@@ -366,6 +397,137 @@ async def test_generate_data_non_image_attachment(
                 }
             ],
         )
+
+    assert result.data == "Summary of the PDF."
+    mock_openai_client.files.create.assert_awaited()
+    kwargs = mock_openai_client.responses.create.await_args.kwargs
+    user_input = kwargs["input"]
+    # Find user message content parts
+    parts: list = []
+    for item in user_input:
+        if isinstance(item, dict) and item.get("role") == "user":
+            content = item.get("content")
+            if isinstance(content, list):
+                parts.extend(content)
+    assert any(
+        p.get("type") == "input_file" and p.get("file_id") == "file_pdf_1" for p in parts
+    )
+    assert mock_openai_client.chat.completions.create.await_count == 0
+
+
+async def test_generate_data_unsupported_attachment_type(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+    ai_task_entity_id: str,
+    tmp_path: Path,
+) -> None:
+    """Unsupported MIME types raise a clear HomeAssistantError."""
+    bin_path = tmp_path / "blob.bin"
+    bin_path.write_bytes(b"\x00\x01\x02\x03")
+
+    with (
+        patch(
+            "homeassistant.components.media_source.async_resolve_media",
+            return_value=MagicMock(
+                url="http://example.com/blob.bin",
+                mime_type="application/octet-stream",
+                path=bin_path,
+            ),
+        ),
+        pytest.raises(HomeAssistantError, match="Only images and documents"),
+    ):
+        await ai_task.async_generate_data(
+            hass,
+            task_name="Blob",
+            entity_id=ai_task_entity_id,
+            instructions="What is this?",
+            attachments=[
+                {
+                    "media_content_id": "media-source://media/blob.bin",
+                    "media_content_type": "application/octet-stream",
+                }
+            ],
+        )
+
+
+async def test_generate_data_pdf_oversize_raises(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+    ai_task_entity_id: str,
+    tmp_path: Path,
+) -> None:
+    """Documents over the Files API 50 MB ceiling are rejected before upload."""
+    from custom_components.grok_conversation.const import DOCUMENT_MAX_BYTES
+
+    pdf_path = tmp_path / "huge.pdf"
+    # Sparse truncate avoids writing 50MB+ of real bytes.
+    with pdf_path.open("wb") as handle:
+        handle.write(b"%PDF-1.4\n")
+        handle.truncate(DOCUMENT_MAX_BYTES + 1)
+
+    with (
+        patch(
+            "homeassistant.components.media_source.async_resolve_media",
+            return_value=MagicMock(
+                url="http://example.com/huge.pdf",
+                mime_type="application/pdf",
+                path=pdf_path,
+            ),
+        ),
+        pytest.raises(HomeAssistantError, match="50 MB"),
+    ):
+        await ai_task.async_generate_data(
+            hass,
+            task_name="Huge",
+            entity_id=ai_task_entity_id,
+            instructions="Summarize",
+            attachments=[
+                {
+                    "media_content_id": "media-source://media/huge.pdf",
+                    "media_content_type": "application/pdf",
+                }
+            ],
+        )
+    mock_openai_client.files.create.assert_not_called()
+
+
+async def test_generate_data_pdf_invalid_header_raises(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+    ai_task_entity_id: str,
+    tmp_path: Path,
+) -> None:
+    """Declared PDFs without a %PDF magic header are rejected."""
+    pdf_path = tmp_path / "notes.pdf"
+    pdf_path.write_bytes(b"not-a-pdf")
+
+    with (
+        patch(
+            "homeassistant.components.media_source.async_resolve_media",
+            return_value=MagicMock(
+                url="http://example.com/notes.pdf",
+                mime_type="application/pdf",
+                path=pdf_path,
+            ),
+        ),
+        pytest.raises(HomeAssistantError, match="not a valid PDF"),
+    ):
+        await ai_task.async_generate_data(
+            hass,
+            task_name="BadPDF",
+            entity_id=ai_task_entity_id,
+            instructions="Summarize",
+            attachments=[
+                {
+                    "media_content_id": "media-source://media/notes.pdf",
+                    "media_content_type": "application/pdf",
+                }
+            ],
+        )
+    mock_openai_client.files.create.assert_not_called()
 
 
 async def test_generate_data_api_error(
