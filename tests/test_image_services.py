@@ -1573,12 +1573,9 @@ async def test_migrate_entry_rewrites_retired_vision_and_fast(
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
 
-    assert entry.minor_version == 3
-    assert entry.options[CONF_VISION_MODEL] == RECOMMENDED_VISION_MODEL
-    assert entry.options[CONF_FAST_MODEL] == RECOMMENDED_FAST_MODEL
-    assert entry.options[CONF_FALLBACK_MODEL] == RECOMMENDED_FALLBACK_MODEL
-    assert entry.options["live_search"] == "web"
-    assert entry.options[CONF_CHAT_MODEL] == RECOMMENDED_CHAT_MODEL
+    assert entry.minor_version == 4
+    assert CONF_VISION_MODEL not in entry.options
+    assert CONF_CHAT_MODEL not in entry.options
 
     ai_task = next(
         s for s in entry.subentries.values() if s.subentry_type == "ai_task_data"
@@ -1591,13 +1588,15 @@ async def test_migrate_entry_rewrites_retired_vision_and_fast(
     assert conversation.data[CONF_CHAT_MODEL] == RECOMMENDED_CHAT_MODEL
     assert conversation.data[CONF_FAST_MODEL] == RECOMMENDED_FAST_MODEL
     assert conversation.data[CONF_FALLBACK_MODEL] == RECOMMENDED_FALLBACK_MODEL
+    assert conversation.data[CONF_VISION_MODEL] == RECOMMENDED_VISION_MODEL
+    assert conversation.data.get("live_search") == "web"
 
 
 async def test_migrate_entry_without_vision_model(
     hass: HomeAssistant,
     mock_openai_client: MagicMock,
 ) -> None:
-    """v1.1 entry without vision_model migrates cleanly to minor 3."""
+    """v1.1 entry without vision_model migrates cleanly to minor 4."""
     assert await async_setup_component(hass, "homeassistant", {})
     entry = MockConfigEntry(
         domain=DOMAIN,
@@ -1626,10 +1625,12 @@ async def test_migrate_entry_without_vision_model(
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
 
-    assert entry.minor_version == 3
-    assert CONF_VISION_MODEL not in entry.options or entry.options.get(
-        CONF_VISION_MODEL
-    ) not in RETIRED_VISION_MODELS
+    assert entry.minor_version == 4
+    conversation = next(
+        s for s in entry.subentries.values() if s.subentry_type == "conversation"
+    )
+    assert conversation.data.get(CONF_VISION_MODEL) not in RETIRED_VISION_MODELS
+    assert conversation.data[CONF_CHAT_MODEL] == RECOMMENDED_CHAT_MODEL
 
 
 async def test_options_flow_rejects_retired_fast_and_vision(
@@ -1637,7 +1638,10 @@ async def test_options_flow_rejects_retired_fast_and_vision(
     mock_config_entry: MockConfigEntry,
     mock_openai_client: MagicMock,
 ) -> None:
-    """Options flow rejects retired fast/vision ids and saves current ones."""
+    """Conversation subentry flow rejects retired fast/vision ids and saves current ones."""
+    from tests.conftest import conversation_subentry
+
+    conv = conversation_subentry(mock_config_entry)
     with (
         patch(
             "custom_components.grok_conversation.config_flow.async_list_chat_models",
@@ -1652,13 +1656,14 @@ async def test_options_flow_rejects_retired_fast_and_vision(
             return_value=None,
         ),
     ):
-        result = await hass.config_entries.options.async_init(
-            mock_config_entry.entry_id
+        result = await hass.config_entries.subentries.async_init(
+            (mock_config_entry.entry_id, "conversation"),
+            context={"source": "reconfigure", "subentry_id": conv.subentry_id},
         )
         assert result["type"] == FlowResultType.FORM
 
         # Reject retired vision
-        result = await hass.config_entries.options.async_configure(
+        result = await hass.config_entries.subentries.async_configure(
             result["flow_id"],
             {
                 CONF_RECOMMENDED: True,
@@ -1670,10 +1675,11 @@ async def test_options_flow_rejects_retired_fast_and_vision(
         assert result["errors"][CONF_VISION_MODEL] == "model_retired"
 
         # Reject retired fast
-        result = await hass.config_entries.options.async_init(
-            mock_config_entry.entry_id
+        result = await hass.config_entries.subentries.async_init(
+            (mock_config_entry.entry_id, "conversation"),
+            context={"source": "reconfigure", "subentry_id": conv.subentry_id},
         )
-        result = await hass.config_entries.options.async_configure(
+        result = await hass.config_entries.subentries.async_configure(
             result["flow_id"],
             {
                 CONF_RECOMMENDED: True,
@@ -1685,10 +1691,11 @@ async def test_options_flow_rejects_retired_fast_and_vision(
         assert result["errors"][CONF_FAST_MODEL] == "model_retired"
 
         # Save valid
-        result = await hass.config_entries.options.async_init(
-            mock_config_entry.entry_id
+        result = await hass.config_entries.subentries.async_init(
+            (mock_config_entry.entry_id, "conversation"),
+            context={"source": "reconfigure", "subentry_id": conv.subentry_id},
         )
-        result = await hass.config_entries.options.async_configure(
+        result = await hass.config_entries.subentries.async_configure(
             result["flow_id"],
             {
                 CONF_RECOMMENDED: True,
@@ -1698,10 +1705,11 @@ async def test_options_flow_rejects_retired_fast_and_vision(
                 CONF_FALLBACK_MODEL: RECOMMENDED_FALLBACK_MODEL,
             },
         )
-        assert result["type"] == FlowResultType.CREATE_ENTRY
-        assert result["data"][CONF_VISION_MODEL] == "grok-4.6"
-        assert result["data"][CONF_FAST_MODEL] == RECOMMENDED_FAST_MODEL
-        assert result["data"][CONF_FALLBACK_MODEL] == RECOMMENDED_FALLBACK_MODEL
+        assert result["type"] in (FlowResultType.ABORT, FlowResultType.CREATE_ENTRY)
+        updated = mock_config_entry.subentries[conv.subentry_id]
+        assert updated.data[CONF_VISION_MODEL] == "grok-4.6"
+        assert updated.data[CONF_FAST_MODEL] == RECOMMENDED_FAST_MODEL
+        assert updated.data[CONF_FALLBACK_MODEL] == RECOMMENDED_FALLBACK_MODEL
 
 
 @contextmanager
@@ -1785,18 +1793,21 @@ async def test_migrate_minor_2_to_3_preserves_ai_task_subentry(
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
 
-    assert entry.minor_version == 3
+    assert entry.minor_version == 4
     ai_tasks = [
         s for s in entry.subentries.values() if s.subentry_type == "ai_task_data"
     ]
     assert len(ai_tasks) == 1
     assert ai_tasks[0].subentry_id == subentry_id_before
     assert ai_tasks[0].data[CONF_CHAT_MODEL] == RECOMMENDED_CHAT_MODEL
-    assert entry.options[CONF_VISION_MODEL] == RECOMMENDED_VISION_MODEL
-    assert entry.options[CONF_FAST_MODEL] == RECOMMENDED_FAST_MODEL
-    assert entry.options[CONF_FALLBACK_MODEL] == RECOMMENDED_FALLBACK_MODEL
+    conversation = next(
+        s for s in entry.subentries.values() if s.subentry_type == "conversation"
+    )
+    assert conversation.data[CONF_VISION_MODEL] == RECOMMENDED_VISION_MODEL
+    assert conversation.data[CONF_FAST_MODEL] == RECOMMENDED_FAST_MODEL
+    assert conversation.data[CONF_FALLBACK_MODEL] == RECOMMENDED_FALLBACK_MODEL
+    assert conversation.data.get("live_search") == "web"
     assert entry.options["keep_me"] is True
-    assert entry.options["live_search"] == "web"
     assert (
         registry.async_get_entity_id("ai_task", DOMAIN, subentry_id_before)
         == entity_id_before
@@ -1828,9 +1839,12 @@ async def test_migrate_minor_2_deleted_ai_task_stays_deleted(
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
 
-    assert entry.minor_version == 3
+    assert entry.minor_version == 4
     assert not any(s.subentry_type == "ai_task_data" for s in entry.subentries.values())
-    assert entry.options[CONF_FAST_MODEL] == RECOMMENDED_FAST_MODEL
+    conversation = next(
+        s for s in entry.subentries.values() if s.subentry_type == "conversation"
+    )
+    assert conversation.data[CONF_FAST_MODEL] == RECOMMENDED_FAST_MODEL
 
 
 async def test_migrate_multiple_ai_task_subentries(
@@ -1878,7 +1892,7 @@ async def test_migrate_multiple_ai_task_subentries(
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
 
-    assert entry.minor_version == 3
+    assert entry.minor_version == 4
     ai_tasks = [
         s for s in entry.subentries.values() if s.subentry_type == "ai_task_data"
     ]
@@ -1891,28 +1905,33 @@ async def test_migrate_entry_idempotent(
     hass: HomeAssistant,
     mock_openai_client: MagicMock,
 ) -> None:
-    """An entry already at minor 3 is left alone; re-running changes nothing."""
+    """An entry already at minor 4 is left alone; re-running changes nothing."""
     assert await async_setup_component(hass, "homeassistant", {})
+    from custom_components.grok_conversation.config_flow import (
+        RECOMMENDED_CONVERSATION_OPTIONS,
+        RECOMMENDED_PARENT_OPTIONS,
+    )
+
     entry = MockConfigEntry(
         domain=DOMAIN,
         title="xAI Grok",
         data={CONF_API_KEY: "test-key"},
-        options={
-            CONF_CHAT_MODEL: RECOMMENDED_CHAT_MODEL,
-            CONF_FAST_MODEL: RECOMMENDED_FAST_MODEL,
-            CONF_FALLBACK_MODEL: RECOMMENDED_FALLBACK_MODEL,
-            CONF_VISION_MODEL: RECOMMENDED_VISION_MODEL,
-            "keep_me": "stable",
-        },
+        options={**dict(RECOMMENDED_PARENT_OPTIONS), "keep_me": "stable"},
         version=1,
-        minor_version=3,
+        minor_version=4,
         subentries_data=[
+            {
+                "subentry_type": "conversation",
+                "title": "Grok Conversation",
+                "data": dict(RECOMMENDED_CONVERSATION_OPTIONS),
+                "unique_id": None,
+            },
             {
                 "subentry_type": "ai_task_data",
                 "title": "Grok AI Task",
                 "data": dict(RECOMMENDED_AI_TASK_OPTIONS),
                 "unique_id": None,
-            }
+            },
         ],
     )
     entry.add_to_hass(hass)
@@ -1923,12 +1942,12 @@ async def test_migrate_entry_idempotent(
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
 
-    assert entry.minor_version == 3
+    assert entry.minor_version == 4
     assert dict(entry.options) == options_before
     assert {sid: dict(s.data) for sid, s in entry.subentries.items()} == sub_before
 
     assert await async_migrate_entry(hass, entry)
-    assert entry.minor_version == 3
+    assert entry.minor_version == 4
     assert dict(entry.options) == options_before
     assert {sid: dict(s.data) for sid, s in entry.subentries.items()} == sub_before
 
@@ -1990,10 +2009,13 @@ async def test_migrate_each_retired_vision_id(
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
 
-    assert entry.minor_version == 3
-    assert entry.options[CONF_VISION_MODEL] == RECOMMENDED_VISION_MODEL
+    assert entry.minor_version == 4
+    conversation = next(
+        s for s in entry.subentries.values() if s.subentry_type == "conversation"
+    )
+    assert conversation.data[CONF_VISION_MODEL] == RECOMMENDED_VISION_MODEL
+    assert conversation.data[CONF_CHAT_MODEL] == RECOMMENDED_CHAT_MODEL
     assert entry.options["keep_me"] == retired_id
-    assert entry.options[CONF_CHAT_MODEL] == RECOMMENDED_CHAT_MODEL
 
 
 @pytest.mark.parametrize("retired_id", sorted(RETIRED_CHAT_MODELS))
@@ -2012,7 +2034,7 @@ async def test_migrate_each_retired_chat_id(
     option_key: str,
     recommended: str,
 ) -> None:
-    """Every retired chat/fast/fallback id is rewritten on entry options."""
+    """Every retired chat/fast/fallback id is rewritten on the conversation subentry."""
     assert await async_setup_component(hass, "homeassistant", {})
     options = {
         CONF_CHAT_MODEL: RECOMMENDED_CHAT_MODEL,
@@ -2043,10 +2065,12 @@ async def test_migrate_each_retired_chat_id(
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
 
-    assert entry.minor_version == 3
-    assert entry.options[option_key] == recommended
+    assert entry.minor_version == 4
+    conversation = next(
+        s for s in entry.subentries.values() if s.subentry_type == "conversation"
+    )
+    assert conversation.data[option_key] == recommended
     assert entry.options["keep_me"] is True
-    # Other model keys that were already recommended stay put
     for key, value in (
         (CONF_CHAT_MODEL, RECOMMENDED_CHAT_MODEL),
         (CONF_FAST_MODEL, RECOMMENDED_FAST_MODEL),
@@ -2054,7 +2078,7 @@ async def test_migrate_each_retired_chat_id(
     ):
         if key == option_key:
             continue
-        assert entry.options[key] == value
+        assert conversation.data[key] == value
 
 
 @pytest.mark.parametrize("retired_id", sorted(RETIRED_CHAT_MODELS))
@@ -2091,7 +2115,7 @@ async def test_migrate_each_retired_chat_id_on_ai_task_subentry(
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
 
-    assert entry.minor_version == 3
+    assert entry.minor_version == 4
     ai_task = next(
         s for s in entry.subentries.values() if s.subentry_type == "ai_task_data"
     )

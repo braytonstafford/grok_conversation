@@ -454,12 +454,18 @@ async def test_entity_chat_never_sends_effort_on_unsupported(
 
 
 def _set_entry_options(entry: MockConfigEntry, **updates: object) -> None:
-    """Replace entry.options without triggering a config-entry reload."""
-    merged = {**dict(entry.options), **updates}
-    # Drop keys explicitly set to a sentinel? Callers omit CONF_REASONING_EFFORT
-    # by not including it; if present in RECOMMENDED_OPTIONS it stays unless
-    # popped below.
-    object.__setattr__(entry, "options", MappingProxyType(merged))
+    """Replace conversation subentry data without triggering a reload."""
+    from types import MappingProxyType as MPT
+
+    sub = next(
+        s for s in entry.subentries.values() if s.subentry_type == "conversation"
+    )
+    merged = {**dict(sub.data), **updates}
+    for key, value in list(merged.items()):
+        if value is None and key in updates:
+            merged.pop(key, None)
+    # Mutate the MockConfigEntry subentry in place (test-only).
+    object.__setattr__(sub, "data", MPT(merged))
 
 
 def _mock_search_response(text: str = "latest score is 3-1") -> MagicMock:
@@ -483,15 +489,16 @@ async def test_search_pass_omits_effort_when_unset(
     mock_openai_client: MagicMock,
 ) -> None:
     """Live-search pass: unset option => not sent on supported model."""
-    opts = {
-        **dict(mock_config_entry.options),
-        CONF_INTERACTION_MODE: "chat_only",
-        CONF_LIVE_SEARCH: "web",
-        CONF_CHAT_MODEL: "grok-4.3-latest",
-        CONF_RECOMMENDED: True,
-    }
-    opts.pop(CONF_REASONING_EFFORT, None)
-    object.__setattr__(mock_config_entry, "options", MappingProxyType(opts))
+    _set_entry_options(
+        mock_config_entry,
+        **{
+            CONF_INTERACTION_MODE: "chat_only",
+            CONF_LIVE_SEARCH: "web",
+            CONF_CHAT_MODEL: "grok-4.3-latest",
+            CONF_RECOMMENDED: True,
+            CONF_REASONING_EFFORT: None,
+        },
+    )
 
     mock_openai_client.responses.create = AsyncMock(
         return_value=_mock_search_response()

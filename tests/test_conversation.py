@@ -489,10 +489,10 @@ async def _reload_with_options(
     mock_openai_client: MagicMock,
     **updates: object,
 ) -> None:
-    """Update options and reload so _update_control_feature re-runs."""
-    hass.config_entries.async_update_entry(
-        entry, options={**dict(entry.options), **updates}
-    )
+    """Update conversation subentry options and reload so features re-run."""
+    from tests.conftest import update_conversation_options
+
+    update_conversation_options(hass, entry, **updates)
     with (
         patch(
             "custom_components.grok_conversation.openai.AsyncOpenAI",
@@ -538,8 +538,11 @@ async def test_control_feature_absent_without_llm_api(
     mock_config_entry: MockConfigEntry,
 ) -> None:
     """Tools mode without llm_hass_api does not advertise CONTROL."""
-    assert mock_config_entry.options.get(CONF_INTERACTION_MODE) == MODE_TOOLS
-    assert CONF_LLM_HASS_API not in mock_config_entry.options
+    from tests.conftest import conversation_subentry
+
+    sub = conversation_subentry(mock_config_entry)
+    assert sub.data.get(CONF_INTERACTION_MODE) == MODE_TOOLS
+    assert CONF_LLM_HASS_API not in sub.data
     assert _supported_features(hass, mock_config_entry) == NO_CONTROL
 
 

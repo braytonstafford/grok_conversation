@@ -63,7 +63,9 @@ from .const import (
     CONF_TOP_P,
     CONF_VISION_MODEL,
     CONF_VOICE_OPTIMIZED,
+    CONVERSATION_OPTION_KEYS,
     DEFAULT_AI_TASK_NAME,
+    DEFAULT_CONVERSATION_NAME,
     DOMAIN,
     GROK_SYSTEM_PROMPT,
     MODE_CHAT_ONLY,
@@ -139,7 +141,7 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
     }
 )
 
-RECOMMENDED_OPTIONS = {
+RECOMMENDED_CONVERSATION_OPTIONS = {
     CONF_RECOMMENDED: True,
     CONF_PROMPT: GROK_SYSTEM_PROMPT,
     CONF_CHAT_MODEL: RECOMMENDED_CHAT_MODEL,
@@ -154,6 +156,15 @@ RECOMMENDED_OPTIONS = {
     CONF_VOICE_OPTIMIZED: RECOMMENDED_VOICE_OPTIMIZED,
     CONF_AUTO_MODEL_ROUTING: RECOMMENDED_AUTO_MODEL_ROUTING,
     CONF_HOME_CONTEXT: RECOMMENDED_HOME_CONTEXT,
+    CONF_SEARCH_ALLOWED_DOMAINS: RECOMMENDED_SEARCH_ALLOWED_DOMAINS,
+    CONF_SEARCH_EXCLUDED_DOMAINS: RECOMMENDED_SEARCH_EXCLUDED_DOMAINS,
+    CONF_SEARCH_ALLOWED_X_HANDLES: RECOMMENDED_SEARCH_ALLOWED_X_HANDLES,
+    CONF_SEARCH_EXCLUDED_X_HANDLES: RECOMMENDED_SEARCH_EXCLUDED_X_HANDLES,
+    CONF_SEARCH_FROM_DATE: RECOMMENDED_SEARCH_FROM_DATE,
+    CONF_SEARCH_TO_DATE: RECOMMENDED_SEARCH_TO_DATE,
+}
+
+RECOMMENDED_PARENT_OPTIONS = {
     CONF_ENABLE_TTS: RECOMMENDED_ENABLE_TTS,
     CONF_ENABLE_STT: RECOMMENDED_ENABLE_STT,
     CONF_TTS_VOICE: RECOMMENDED_TTS_VOICE,
@@ -163,13 +174,48 @@ RECOMMENDED_OPTIONS = {
     CONF_STT_KEYTERMS: RECOMMENDED_STT_KEYTERMS,
     CONF_STT_FILLER_WORDS: RECOMMENDED_STT_FILLER_WORDS,
     CONF_STT_VAD_THRESHOLD: RECOMMENDED_STT_VAD_THRESHOLD,
-    CONF_SEARCH_ALLOWED_DOMAINS: RECOMMENDED_SEARCH_ALLOWED_DOMAINS,
-    CONF_SEARCH_EXCLUDED_DOMAINS: RECOMMENDED_SEARCH_EXCLUDED_DOMAINS,
-    CONF_SEARCH_ALLOWED_X_HANDLES: RECOMMENDED_SEARCH_ALLOWED_X_HANDLES,
-    CONF_SEARCH_EXCLUDED_X_HANDLES: RECOMMENDED_SEARCH_EXCLUDED_X_HANDLES,
-    CONF_SEARCH_FROM_DATE: RECOMMENDED_SEARCH_FROM_DATE,
-    CONF_SEARCH_TO_DATE: RECOMMENDED_SEARCH_TO_DATE,
+    CONF_BUDGET_WARN_USD: RECOMMENDED_BUDGET_WARN_USD,
 }
+
+# Combined defaults kept for migrations / tests that still seed a flat options dict.
+RECOMMENDED_OPTIONS = {
+    **RECOMMENDED_CONVERSATION_OPTIONS,
+    **RECOMMENDED_PARENT_OPTIONS,
+}
+
+
+def extract_conversation_options(
+    options: dict[str, Any] | MappingProxyType[str, Any],
+) -> dict[str, Any]:
+    """Copy Assist/conversation keys from a flat options dict."""
+    data = {
+        key: options[key]
+        for key in CONVERSATION_OPTION_KEYS
+        if key in options
+    }
+    # Ensure recommended defaults for keys missing from older entries.
+    for key, value in RECOMMENDED_CONVERSATION_OPTIONS.items():
+        data.setdefault(key, value)
+    return data
+
+
+def extract_parent_options(
+    options: dict[str, Any] | MappingProxyType[str, Any],
+) -> dict[str, Any]:
+    """Copy TTS/STT/budget keys from a flat options dict.
+
+    Unknown non-conversation keys are preserved so custom / future options
+    are not dropped during the minor-4 split.
+    """
+    data = dict(RECOMMENDED_PARENT_OPTIONS)
+    for key in RECOMMENDED_PARENT_OPTIONS:
+        if key in options:
+            data[key] = options[key]
+    for key, value in options.items():
+        if key in CONVERSATION_OPTION_KEYS or key in data:
+            continue
+        data[key] = value
+    return data
 
 
 async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str, Any]:
@@ -205,7 +251,7 @@ class OpenAIConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Grok Conversation."""
 
     VERSION = 1
-    MINOR_VERSION = 3
+    MINOR_VERSION = 4
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -237,8 +283,14 @@ class OpenAIConfigFlow(ConfigFlow, domain=DOMAIN):
             return self.async_create_entry(
                 title="xAI Grok",
                 data=user_input,
-                options=RECOMMENDED_OPTIONS,
+                options=dict(RECOMMENDED_PARENT_OPTIONS),
                 subentries=[
+                    {
+                        "subentry_type": "conversation",
+                        "data": dict(RECOMMENDED_CONVERSATION_OPTIONS),
+                        "title": DEFAULT_CONVERSATION_NAME,
+                        "unique_id": None,
+                    },
                     {
                         "subentry_type": "ai_task_data",
                         "data": dict(RECOMMENDED_AI_TASK_OPTIONS),
@@ -269,220 +321,162 @@ class OpenAIConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> dict[str, type[ConfigSubentryFlow]]:
         """Return subentries supported by this integration."""
         return {
+            "conversation": GrokConversationSubentryFlowHandler,
             "ai_task_data": GrokAITaskSubentryFlowHandler,
         }
 
 
 class OpenAIOptionsFlow(OptionsFlow):
-    """Grok config flow options handler."""
+    """Parent entry options: TTS / STT / budget (Assist lives on conversation subentries)."""
 
     def __init__(self, config_entry: ConfigEntry) -> None:
-        """Initialize options flow."""
-        self.last_rendered_recommended = config_entry.options.get(
-            CONF_RECOMMENDED, False
-        )
-        self._chat_models: list[str] | None = None
-
-    async def _async_get_chat_models(self) -> list[str]:
-        """List chat models from xAI (cached per options flow session)."""
-        if self._chat_models is not None:
-            return self._chat_models
-
-        api_key = self.config_entry.data.get(CONF_API_KEY, "")
-        client = openai.AsyncOpenAI(
-            api_key=api_key,
-            base_url="https://api.x.ai/v1",
-            # Legacy HTTPX clients are supported at runtime only (openai 3.x / HTTPX2).
-            http_client=cast(Any, get_async_client(self.hass)),
-        )
-        models = await async_list_chat_models(client)
-        # Never offer retired ids in the picker
-        models = [m for m in models if m not in RETIRED_MODELS]
-
-        # Ensure currently configured models always appear even if filtered out
-        # (unless they are retired — those use the recommended default instead).
-        options = self.config_entry.options
-        for key, default in (
-            (CONF_CHAT_MODEL, RECOMMENDED_CHAT_MODEL),
-            (CONF_FAST_MODEL, RECOMMENDED_FAST_MODEL),
-            (CONF_FALLBACK_MODEL, RECOMMENDED_FALLBACK_MODEL),
-            (CONF_VISION_MODEL, RECOMMENDED_VISION_MODEL),
-        ):
-            current = effective_model_choice(options.get(key), default)
-            if (
-                isinstance(current, str)
-                and current
-                and current not in models
-                and is_chat_model_id(current)
-            ):
-                models = [current, *models]
-
-        self._chat_models = models
-        return models
+        """Initialize options flow (config_entry also injected by HA as self.config_entry)."""
+        self._config_entry = config_entry
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Manage the options."""
+        """Manage parent (voice / budget) options."""
         options: dict[str, Any] | MappingProxyType[str, Any] = self.config_entry.options
-        errors: dict[str, str] = {}
-        chat_models = await self._async_get_chat_models()
 
         if user_input is not None:
-            if user_input[CONF_RECOMMENDED] == self.last_rendered_recommended:
-                llm_hass_api = user_input.get(CONF_LLM_HASS_API)
-                if llm_hass_api:
-                    try:
-                        available_apis = list(llm.async_get_apis(self.hass))
-                        available_api_ids = {api.id for api in available_apis}
-                        available_by_name = {
-                            (api.name or "").strip().lower(): api.id
-                            for api in available_apis
-                        }
-                    except Exception as err:  # noqa: BLE001
-                        _LOGGER.error("Error getting available LLM APIs: %s", err)
-                        available_apis = []
-                        available_api_ids = set()
-                        available_by_name = {}
+            # Preserve any legacy Assist keys still on the parent until cleaned up.
+            merged = {
+                key: value
+                for key, value in dict(options).items()
+                if key in CONVERSATION_OPTION_KEYS
+            }
+            merged.update(user_input)
+            return self.async_create_entry(title="", data=merged)
 
-                    if isinstance(llm_hass_api, str):
-                        api_list = [llm_hass_api]
-                    elif isinstance(llm_hass_api, list):
-                        api_list = list(llm_hass_api)
-                    else:
-                        api_list = []
-
-                    if "none" in api_list:
-                        api_list.remove("none")
-
-                    # Resolve common aliases / display names → API ids
-                    resolved: list[str] = []
-                    for api_id in api_list:
-                        if api_id in available_api_ids:
-                            resolved.append(api_id)
-                            continue
-                        by_name = available_by_name.get(str(api_id).strip().lower())
-                        if by_name:
-                            resolved.append(by_name)
-                            continue
-                        # Common HA Assist aliases
-                        key = str(api_id).strip().lower()
-                        if key in {"assist", "home assistant", "homeassistant"} and available_apis:
-                            pick = next(
-                                (
-                                    a.id
-                                    for a in available_apis
-                                    if "assist" in a.id.lower()
-                                    or "assist" in (a.name or "").lower()
-                                    or a.id == "homeassistant"
-                                ),
-                                available_apis[0].id,
-                            )
-                            resolved.append(pick)
-                            continue
-                        resolved.append(api_id)
-
-                    # Dedupe preserve order
-                    seen: set[str] = set()
-                    api_list = []
-                    for a in resolved:
-                        if a not in seen:
-                            seen.add(a)
-                            api_list.append(a)
-
-                    if not api_list:
-                        user_input.pop(CONF_LLM_HASS_API, None)
-                    else:
-                        invalid_apis = [
-                            api_id
-                            for api_id in api_list
-                            if api_id not in available_api_ids
-                        ]
-                        if invalid_apis and available_api_ids:
-                            api_list = [
-                                a for a in api_list if a in available_api_ids
-                            ]
-                            if not api_list:
-                                errors[CONF_LLM_HASS_API] = "llm_api_not_found"
-                                _LOGGER.warning(
-                                    "LLM API(s) not found: %s. Available: %s",
-                                    invalid_apis,
-                                    available_api_ids,
-                                )
-                            else:
-                                user_input[CONF_LLM_HASS_API] = api_list
-                        elif invalid_apis and not available_api_ids:
-                            _LOGGER.warning(
-                                "No LLM APIs registered yet; saving selection %s",
-                                api_list,
-                            )
-                            user_input[CONF_LLM_HASS_API] = api_list
-                        else:
-                            user_input[CONF_LLM_HASS_API] = api_list
-                else:
-                    user_input.pop(CONF_LLM_HASS_API, None)
-
-                # Validate model picks (allow custom values that look chat-capable)
-                for model_key in (CONF_CHAT_MODEL, CONF_FAST_MODEL, CONF_FALLBACK_MODEL):
-                    model_val = user_input.get(model_key)
-                    if not model_val:
-                        continue
-                    if model_val in RETIRED_CHAT_MODELS:
-                        errors[model_key] = "model_retired"
-                    elif model_val in UNSUPPORTED_MODELS or not is_chat_model_id(
-                        str(model_val)
-                    ):
-                        errors[model_key] = "model_not_supported"
-
-                vision_val = user_input.get(CONF_VISION_MODEL)
-                if vision_val in RETIRED_VISION_MODELS:
-                    errors[CONF_VISION_MODEL] = "model_retired"
-                elif vision_val and (
-                    vision_val in UNSUPPORTED_MODELS
-                    or not is_chat_model_id(str(vision_val))
-                ):
-                    errors[CONF_VISION_MODEL] = "model_not_supported"
-
-                # X search date range: real calendar days; from must not be after to
-                raw_from = str(
-                    user_input.get(CONF_SEARCH_FROM_DATE, "") or ""
-                ).strip()
-                raw_to = str(user_input.get(CONF_SEARCH_TO_DATE, "") or "").strip()
-                norm_from = normalize_search_date(raw_from) if raw_from else None
-                norm_to = normalize_search_date(raw_to) if raw_to else None
-                if raw_from and norm_from is None:
-                    errors[CONF_SEARCH_FROM_DATE] = "search_date_invalid"
-                if raw_to and norm_to is None:
-                    errors[CONF_SEARCH_TO_DATE] = "search_date_invalid"
-                if (
-                    norm_from
-                    and norm_to
-                    and CONF_SEARCH_FROM_DATE not in errors
-                    and CONF_SEARCH_TO_DATE not in errors
-                    and norm_from > norm_to
-                ):
-                    errors[CONF_SEARCH_FROM_DATE] = "search_date_range_invalid"
-                    errors[CONF_SEARCH_TO_DATE] = "search_date_range_invalid"
-
-                if not errors:
-                    return self.async_create_entry(title="", data=user_input)
-            else:
-                # Recommended checkbox toggled — re-render form, keep other values
-                self.last_rendered_recommended = user_input[CONF_RECOMMENDED]
-                options = {
-                    **dict(options),
-                    **user_input,
-                    CONF_RECOMMENDED: user_input[CONF_RECOMMENDED],
-                }
-
-        schema = openai_config_option_schema(
-            self.hass, options, chat_models=chat_models
-        )
+        schema = parent_config_option_schema(options)
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema(schema),
-            errors=errors,
         )
+
+
+def _resolve_llm_hass_api(
+    hass: HomeAssistant, llm_hass_api: Any, errors: dict[str, str]
+) -> Any | None:
+    """Normalize / validate llm_hass_api selection; mutate errors on failure."""
+    if not llm_hass_api:
+        return None
+    try:
+        available_apis = list(llm.async_get_apis(hass))
+        available_api_ids = {api.id for api in available_apis}
+        available_by_name = {
+            (api.name or "").strip().lower(): api.id for api in available_apis
+        }
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.error("Error getting available LLM APIs: %s", err)
+        available_apis = []
+        available_api_ids = set()
+        available_by_name = {}
+
+    if isinstance(llm_hass_api, str):
+        api_list = [llm_hass_api]
+    elif isinstance(llm_hass_api, list):
+        api_list = list(llm_hass_api)
+    else:
+        api_list = []
+
+    if "none" in api_list:
+        api_list.remove("none")
+
+    resolved: list[str] = []
+    for api_id in api_list:
+        if api_id in available_api_ids:
+            resolved.append(api_id)
+            continue
+        by_name = available_by_name.get(str(api_id).strip().lower())
+        if by_name:
+            resolved.append(by_name)
+            continue
+        key = str(api_id).strip().lower()
+        if key in {"assist", "home assistant", "homeassistant"} and available_apis:
+            pick = next(
+                (
+                    a.id
+                    for a in available_apis
+                    if "assist" in a.id.lower()
+                    or "assist" in (a.name or "").lower()
+                    or a.id == "homeassistant"
+                ),
+                available_apis[0].id,
+            )
+            resolved.append(pick)
+            continue
+        resolved.append(api_id)
+
+    seen: set[str] = set()
+    api_list = []
+    for api_id in resolved:
+        if api_id not in seen:
+            seen.add(api_id)
+            api_list.append(api_id)
+
+    if not api_list:
+        return None
+
+    invalid_apis = [api_id for api_id in api_list if api_id not in available_api_ids]
+    if invalid_apis and available_api_ids:
+        api_list = [a for a in api_list if a in available_api_ids]
+        if not api_list:
+            errors[CONF_LLM_HASS_API] = "llm_api_not_found"
+            _LOGGER.warning(
+                "LLM API(s) not found: %s. Available: %s",
+                invalid_apis,
+                available_api_ids,
+            )
+            return None
+        return api_list
+    if invalid_apis and not available_api_ids:
+        _LOGGER.warning(
+            "No LLM APIs registered yet; saving selection %s",
+            api_list,
+        )
+    return api_list
+
+
+def _validate_conversation_models(
+    user_input: dict[str, Any], errors: dict[str, str]
+) -> None:
+    """Validate chat/vision model picks and search date range."""
+    for model_key in (CONF_CHAT_MODEL, CONF_FAST_MODEL, CONF_FALLBACK_MODEL):
+        model_val = user_input.get(model_key)
+        if not model_val:
+            continue
+        if model_val in RETIRED_CHAT_MODELS:
+            errors[model_key] = "model_retired"
+        elif model_val in UNSUPPORTED_MODELS or not is_chat_model_id(str(model_val)):
+            errors[model_key] = "model_not_supported"
+
+    vision_val = user_input.get(CONF_VISION_MODEL)
+    if vision_val in RETIRED_VISION_MODELS:
+        errors[CONF_VISION_MODEL] = "model_retired"
+    elif vision_val and (
+        vision_val in UNSUPPORTED_MODELS or not is_chat_model_id(str(vision_val))
+    ):
+        errors[CONF_VISION_MODEL] = "model_not_supported"
+
+    raw_from = str(user_input.get(CONF_SEARCH_FROM_DATE, "") or "").strip()
+    raw_to = str(user_input.get(CONF_SEARCH_TO_DATE, "") or "").strip()
+    norm_from = normalize_search_date(raw_from) if raw_from else None
+    norm_to = normalize_search_date(raw_to) if raw_to else None
+    if raw_from and norm_from is None:
+        errors[CONF_SEARCH_FROM_DATE] = "search_date_invalid"
+    if raw_to and norm_to is None:
+        errors[CONF_SEARCH_TO_DATE] = "search_date_invalid"
+    if (
+        norm_from
+        and norm_to
+        and CONF_SEARCH_FROM_DATE not in errors
+        and CONF_SEARCH_TO_DATE not in errors
+        and norm_from > norm_to
+    ):
+        errors[CONF_SEARCH_FROM_DATE] = "search_date_range_invalid"
+        errors[CONF_SEARCH_TO_DATE] = "search_date_range_invalid"
 
 
 def _model_select(
@@ -506,12 +500,133 @@ def _model_select(
     )
 
 
+def parent_config_option_schema(
+    options: dict[str, Any] | MappingProxyType[str, Any],
+) -> VolDictType:
+    """Return schema for parent entry TTS/STT/budget options."""
+    return {
+        vol.Optional(
+            CONF_ENABLE_TTS,
+            description={
+                "suggested_value": options.get(CONF_ENABLE_TTS, RECOMMENDED_ENABLE_TTS)
+            },
+            default=options.get(CONF_ENABLE_TTS, RECOMMENDED_ENABLE_TTS),
+        ): bool,
+        vol.Optional(
+            CONF_ENABLE_STT,
+            description={
+                "suggested_value": options.get(CONF_ENABLE_STT, RECOMMENDED_ENABLE_STT)
+            },
+            default=options.get(CONF_ENABLE_STT, RECOMMENDED_ENABLE_STT),
+        ): bool,
+        vol.Optional(
+            CONF_TTS_VOICE,
+            description={
+                "suggested_value": options.get(CONF_TTS_VOICE, RECOMMENDED_TTS_VOICE)
+            },
+            default=options.get(CONF_TTS_VOICE, RECOMMENDED_TTS_VOICE),
+        ): SelectSelector(
+            SelectSelectorConfig(
+                options=[
+                    SelectOptionDict(value=vid, label=label)
+                    for vid, label in sorted(
+                        XAI_VOICES.items(), key=lambda x: x[1].lower()
+                    )
+                ],
+                mode=SelectSelectorMode.DROPDOWN,
+            )
+        ),
+        vol.Optional(
+            CONF_TTS_LANGUAGE,
+            description={
+                "suggested_value": options.get(
+                    CONF_TTS_LANGUAGE, RECOMMENDED_TTS_LANGUAGE
+                )
+            },
+            default=options.get(CONF_TTS_LANGUAGE, RECOMMENDED_TTS_LANGUAGE),
+        ): SelectSelector(
+            SelectSelectorConfig(
+                options=[
+                    SelectOptionDict(value=code, label=code)
+                    for code in TTS_LANGUAGES
+                    if code != "auto"
+                ]
+                + [SelectOptionDict(value="auto", label="auto (detect)")],
+                mode=SelectSelectorMode.DROPDOWN,
+            )
+        ),
+        vol.Optional(
+            CONF_TTS_SPEED,
+            description={
+                "suggested_value": options.get(CONF_TTS_SPEED, RECOMMENDED_TTS_SPEED)
+            },
+            default=options.get(CONF_TTS_SPEED, RECOMMENDED_TTS_SPEED),
+        ): NumberSelector(NumberSelectorConfig(min=0.7, max=1.5, step=0.05)),
+        vol.Optional(
+            CONF_STT_LANGUAGE,
+            description={
+                "suggested_value": options.get(
+                    CONF_STT_LANGUAGE, RECOMMENDED_STT_LANGUAGE
+                )
+            },
+            default=options.get(CONF_STT_LANGUAGE, RECOMMENDED_STT_LANGUAGE),
+        ): SelectSelector(
+            SelectSelectorConfig(
+                options=[
+                    SelectOptionDict(value=code, label=code) for code in STT_LANGUAGES
+                ],
+                mode=SelectSelectorMode.DROPDOWN,
+            )
+        ),
+        vol.Optional(
+            CONF_STT_KEYTERMS,
+            description={
+                "suggested_value": options.get(
+                    CONF_STT_KEYTERMS, RECOMMENDED_STT_KEYTERMS
+                )
+            },
+            default=options.get(CONF_STT_KEYTERMS, RECOMMENDED_STT_KEYTERMS),
+        ): TextSelector(TextSelectorConfig(multiline=True)),
+        vol.Optional(
+            CONF_STT_FILLER_WORDS,
+            description={
+                "suggested_value": options.get(
+                    CONF_STT_FILLER_WORDS, RECOMMENDED_STT_FILLER_WORDS
+                )
+            },
+            default=options.get(CONF_STT_FILLER_WORDS, RECOMMENDED_STT_FILLER_WORDS),
+        ): bool,
+        vol.Optional(
+            CONF_STT_VAD_THRESHOLD,
+            description={
+                "suggested_value": options.get(
+                    CONF_STT_VAD_THRESHOLD, RECOMMENDED_STT_VAD_THRESHOLD
+                )
+            },
+            default=options.get(CONF_STT_VAD_THRESHOLD, RECOMMENDED_STT_VAD_THRESHOLD),
+        ): NumberSelector(NumberSelectorConfig(min=0, max=1, step=0.05)),
+        vol.Optional(
+            CONF_BUDGET_WARN_USD,
+            description={
+                "suggested_value": options.get(
+                    CONF_BUDGET_WARN_USD, RECOMMENDED_BUDGET_WARN_USD
+                )
+            },
+            default=options.get(CONF_BUDGET_WARN_USD, RECOMMENDED_BUDGET_WARN_USD),
+        ): NumberSelector(
+            NumberSelectorConfig(min=0, max=10000, step=0.5, unit_of_measurement="USD")
+        ),
+    }
+
+
 def openai_config_option_schema(
     hass: HomeAssistant,
     options: dict[str, Any] | MappingProxyType[str, Any],
     chat_models: list[str] | None = None,
+    *,
+    include_voice: bool = False,
 ) -> VolDictType:
-    """Return a schema for Grok completion options."""
+    """Return a schema for Grok conversation (Assist) options."""
     models = chat_models or [
         RECOMMENDED_CHAT_MODEL,
         RECOMMENDED_FAST_MODEL,
@@ -762,113 +877,13 @@ def openai_config_option_schema(
                 CONF_AUTO_MODEL_ROUTING, RECOMMENDED_AUTO_MODEL_ROUTING
             ),
         ): bool,
-        # --- Voice (TTS / STT for Assist pipelines) ---
-        vol.Optional(
-            CONF_ENABLE_TTS,
-            description={
-                "suggested_value": options.get(CONF_ENABLE_TTS, RECOMMENDED_ENABLE_TTS)
-            },
-            default=options.get(CONF_ENABLE_TTS, RECOMMENDED_ENABLE_TTS),
-        ): bool,
-        vol.Optional(
-            CONF_ENABLE_STT,
-            description={
-                "suggested_value": options.get(CONF_ENABLE_STT, RECOMMENDED_ENABLE_STT)
-            },
-            default=options.get(CONF_ENABLE_STT, RECOMMENDED_ENABLE_STT),
-        ): bool,
-        vol.Optional(
-            CONF_TTS_VOICE,
-            description={
-                "suggested_value": options.get(CONF_TTS_VOICE, RECOMMENDED_TTS_VOICE)
-            },
-            default=options.get(CONF_TTS_VOICE, RECOMMENDED_TTS_VOICE),
-        ): SelectSelector(
-            SelectSelectorConfig(
-                options=[
-                    SelectOptionDict(value=vid, label=label)
-                    for vid, label in sorted(XAI_VOICES.items(), key=lambda x: x[1].lower())
-                ],
-                mode=SelectSelectorMode.DROPDOWN,
-            )
-        ),
-        vol.Optional(
-            CONF_TTS_LANGUAGE,
-            description={
-                "suggested_value": options.get(
-                    CONF_TTS_LANGUAGE, RECOMMENDED_TTS_LANGUAGE
-                )
-            },
-            default=options.get(CONF_TTS_LANGUAGE, RECOMMENDED_TTS_LANGUAGE),
-        ): SelectSelector(
-            SelectSelectorConfig(
-                options=[
-                    SelectOptionDict(value=code, label=code)
-                    for code in TTS_LANGUAGES
-                    if code != "auto"
-                ]
-                + [SelectOptionDict(value="auto", label="auto (detect)")],
-                mode=SelectSelectorMode.DROPDOWN,
-            )
-        ),
-        vol.Optional(
-            CONF_TTS_SPEED,
-            description={
-                "suggested_value": options.get(CONF_TTS_SPEED, RECOMMENDED_TTS_SPEED)
-            },
-            default=options.get(CONF_TTS_SPEED, RECOMMENDED_TTS_SPEED),
-        ): NumberSelector(
-            NumberSelectorConfig(min=0.7, max=1.5, step=0.05)
-        ),
-        vol.Optional(
-            CONF_STT_LANGUAGE,
-            description={
-                "suggested_value": options.get(
-                    CONF_STT_LANGUAGE, RECOMMENDED_STT_LANGUAGE
-                )
-            },
-            default=options.get(CONF_STT_LANGUAGE, RECOMMENDED_STT_LANGUAGE),
-        ): SelectSelector(
-            SelectSelectorConfig(
-                options=[
-                    SelectOptionDict(value=code, label=code) for code in STT_LANGUAGES
-                ],
-                mode=SelectSelectorMode.DROPDOWN,
-            )
-        ),
-        vol.Optional(
-            CONF_STT_KEYTERMS,
-            description={
-                "suggested_value": options.get(
-                    CONF_STT_KEYTERMS, RECOMMENDED_STT_KEYTERMS
-                )
-            },
-            default=options.get(CONF_STT_KEYTERMS, RECOMMENDED_STT_KEYTERMS),
-        ): TextSelector(TextSelectorConfig(multiline=True)),
-        vol.Optional(
-            CONF_STT_FILLER_WORDS,
-            description={
-                "suggested_value": options.get(
-                    CONF_STT_FILLER_WORDS, RECOMMENDED_STT_FILLER_WORDS
-                )
-            },
-            default=options.get(CONF_STT_FILLER_WORDS, RECOMMENDED_STT_FILLER_WORDS),
-        ): bool,
-        vol.Optional(
-            CONF_STT_VAD_THRESHOLD,
-            description={
-                "suggested_value": options.get(
-                    CONF_STT_VAD_THRESHOLD, RECOMMENDED_STT_VAD_THRESHOLD
-                )
-            },
-            default=options.get(
-                CONF_STT_VAD_THRESHOLD, RECOMMENDED_STT_VAD_THRESHOLD
-            ),
-        ): NumberSelector(NumberSelectorConfig(min=0, max=1, step=0.05)),
         vol.Required(
             CONF_RECOMMENDED, default=options.get(CONF_RECOMMENDED, True)
         ): bool,
     }
+
+    if include_voice:
+        schema.update(parent_config_option_schema(options))
 
     # Advanced sampling params only when "Recommended model settings" is off
     if options.get(CONF_RECOMMENDED, True):
@@ -910,20 +925,139 @@ def openai_config_option_schema(
                     mode=SelectSelectorMode.DROPDOWN,
                 )
             ),
-            vol.Optional(
-                CONF_BUDGET_WARN_USD,
-                description={
-                    "suggested_value": options.get(
-                        CONF_BUDGET_WARN_USD, RECOMMENDED_BUDGET_WARN_USD
-                    )
-                },
-                default=options.get(CONF_BUDGET_WARN_USD, RECOMMENDED_BUDGET_WARN_USD),
-            ): NumberSelector(
-                NumberSelectorConfig(min=0, max=10000, step=0.5, unit_of_measurement="USD")
-            ),
         }
     )
     return schema
+
+
+class GrokConversationSubentryFlowHandler(ConfigSubentryFlow):
+    """Flow for managing Grok conversation (Assist) subentries."""
+
+    options: dict[str, Any]
+    _chat_models: list[str] | None = None
+    last_rendered_recommended: bool = True
+
+    @property
+    def _is_new(self) -> bool:
+        """Return if this is a new subentry."""
+        return self.source == "user"
+
+    async def _async_get_chat_models(self) -> list[str]:
+        """List chat models from xAI (cached per subentry flow session)."""
+        if self._chat_models is not None:
+            return self._chat_models
+
+        entry = self._get_entry()
+        api_key = entry.data.get(CONF_API_KEY, "")
+        client = openai.AsyncOpenAI(
+            api_key=api_key,
+            base_url="https://api.x.ai/v1",
+            http_client=cast(Any, get_async_client(self.hass)),
+        )
+        models = await async_list_chat_models(client)
+        models = [m for m in models if m not in RETIRED_MODELS]
+
+        for key, default in (
+            (CONF_CHAT_MODEL, RECOMMENDED_CHAT_MODEL),
+            (CONF_FAST_MODEL, RECOMMENDED_FAST_MODEL),
+            (CONF_FALLBACK_MODEL, RECOMMENDED_FALLBACK_MODEL),
+            (CONF_VISION_MODEL, RECOMMENDED_VISION_MODEL),
+        ):
+            current = effective_model_choice(self.options.get(key), default)
+            if (
+                isinstance(current, str)
+                and current
+                and current not in models
+                and is_chat_model_id(current)
+            ):
+                models = [current, *models]
+
+        self._chat_models = models
+        return models
+
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        """Add a conversation subentry."""
+        self.options = dict(RECOMMENDED_CONVERSATION_OPTIONS)
+        self.last_rendered_recommended = self.options.get(CONF_RECOMMENDED, True)
+        return await self.async_step_init()
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        """Handle reconfiguration of a conversation subentry."""
+        self.options = dict(self._get_reconfigure_subentry().data)
+        self.last_rendered_recommended = self.options.get(CONF_RECOMMENDED, True)
+        return await self.async_step_init()
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        """Manage conversation subentry options."""
+        from homeassistant.config_entries import ConfigEntryState
+
+        if self._get_entry().state is not ConfigEntryState.LOADED:
+            return self.async_abort(reason="entry_not_loaded")
+
+        options = self.options
+        errors: dict[str, str] = {}
+        chat_models = await self._async_get_chat_models()
+
+        if user_input is not None:
+            if user_input[CONF_RECOMMENDED] == self.last_rendered_recommended:
+                resolved = _resolve_llm_hass_api(
+                    self.hass, user_input.get(CONF_LLM_HASS_API), errors
+                )
+                if CONF_LLM_HASS_API in errors:
+                    pass
+                elif resolved is None:
+                    user_input.pop(CONF_LLM_HASS_API, None)
+                else:
+                    user_input[CONF_LLM_HASS_API] = resolved
+
+                _validate_conversation_models(user_input, errors)
+
+                if not errors:
+                    name = user_input.pop(CONF_NAME, None)
+                    # Drop voice/budget keys if a legacy form somehow included them.
+                    data = {
+                        key: value
+                        for key, value in user_input.items()
+                        if key in CONVERSATION_OPTION_KEYS or key == CONF_LLM_HASS_API
+                    }
+                    if self._is_new:
+                        return self.async_create_entry(
+                            title=name or DEFAULT_CONVERSATION_NAME,
+                            data=data,
+                        )
+                    return self.async_update_and_abort(
+                        self._get_entry(),
+                        self._get_reconfigure_subentry(),
+                        data=data,
+                    )
+            else:
+                self.last_rendered_recommended = user_input[CONF_RECOMMENDED]
+                options = {
+                    **dict(options),
+                    **user_input,
+                    CONF_RECOMMENDED: user_input[CONF_RECOMMENDED],
+                }
+                self.options = options
+
+        schema = openai_config_option_schema(
+            self.hass, options, chat_models=chat_models, include_voice=False
+        )
+        if self._is_new:
+            schema = {
+                vol.Required(CONF_NAME, default=DEFAULT_CONVERSATION_NAME): str,
+                **schema,
+            }
+        return self.async_show_form(
+            step_id="init",
+            data_schema=vol.Schema(schema),
+            errors=errors,
+        )
 
 
 class GrokAITaskSubentryFlowHandler(ConfigSubentryFlow):
