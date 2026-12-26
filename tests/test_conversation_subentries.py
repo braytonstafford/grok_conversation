@@ -193,6 +193,80 @@ async def test_migrate_preserves_existing_conversation_subentry(
     assert convs[0].data[CONF_LIVE_SEARCH] == "full"
 
 
+async def test_migrate_recovers_interrupted_conversation_entity_move(
+    hass: HomeAssistant, mock_openai_client: MagicMock
+) -> None:
+    """Subentry already present but entity still on entry_id is reminted.
+
+    Simulates a crash after ``async_add_subentry`` but before unique_id
+    remapping / minor_version bump — the next setup must not leave a
+    duplicate ``conversation.*_2`` while orphaning the original entity_id.
+    """
+    assert await async_setup_component(hass, "homeassistant", {})
+    await hass.async_block_till_done()
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="xAI Grok",
+        data={CONF_API_KEY: "test-key"},
+        options=dict(RECOMMENDED_OPTIONS),
+        version=1,
+        minor_version=3,
+        subentries_data=[
+            {
+                "subentry_type": "conversation",
+                "title": "Grok Conversation",
+                "data": dict(RECOMMENDED_CONVERSATION_OPTIONS),
+                "unique_id": None,
+            },
+            {
+                "subentry_type": "ai_task_data",
+                "title": "Grok AI Task",
+                "data": dict(RECOMMENDED_AI_TASK_OPTIONS),
+                "unique_id": None,
+            },
+        ],
+    )
+    entry.add_to_hass(hass)
+
+    registry = er.async_get(hass)
+    registry.async_get_or_create(
+        "conversation",
+        DOMAIN,
+        entry.entry_id,
+        config_entry=entry,
+        suggested_object_id="xai_grok",
+    )
+    entity_id_before = registry.async_get_entity_id(
+        "conversation", DOMAIN, entry.entry_id
+    )
+    assert entity_id_before is not None
+
+    with _setup_patches(mock_openai_client):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert entry.minor_version == 4
+    conv = next(
+        s for s in entry.subentries.values() if s.subentry_type == "conversation"
+    )
+    assert (
+        registry.async_get_entity_id("conversation", DOMAIN, conv.subentry_id)
+        == entity_id_before
+    )
+    assert registry.async_get_entity_id("conversation", DOMAIN, entry.entry_id) is None
+    our_conversation = [
+        ent
+        for ent in registry.entities.values()
+        if ent.domain == "conversation" and ent.platform == DOMAIN
+    ]
+    assert len(our_conversation) == 1
+    assert our_conversation[0].entity_id == entity_id_before
+    assert our_conversation[0].unique_id == conv.subentry_id
+    assert our_conversation[0].config_subentry_id == conv.subentry_id
+    assert hass.states.get(entity_id_before) is not None
+
+
 async def test_conversation_subentry_create_and_reconfigure(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
@@ -266,3 +340,210 @@ async def test_ha_2026_7_subentry_apis_present() -> None:
     assert ConfigSubentry is not None
     assert ConfigSubentryFlow is not None
     assert hasattr(ConfigFlow, "async_get_supported_subentry_types")
+
+
+async def test_migrate_rewrites_device_keeps_voice_unique_ids(
+    hass: HomeAssistant, mock_openai_client: MagicMock
+) -> None:
+    """Device identifiers move to the conversation subentry; TTS/STT ids stay."""
+    from homeassistant.helpers import device_registry as dr
+
+    from custom_components.grok_conversation.voice_const import (
+        CONF_STT_KEYTERMS,
+        CONF_STT_VAD_THRESHOLD,
+        CONF_TTS_VOICE,
+    )
+    from custom_components.grok_conversation.const import (
+        CONF_BUDGET_WARN_USD,
+        CONF_SEARCH_ALLOWED_DOMAINS,
+        CONF_SEARCH_EXCLUDED_X_HANDLES,
+        CONF_SEARCH_FROM_DATE,
+    )
+
+    assert await async_setup_component(hass, "homeassistant", {})
+    await hass.async_block_till_done()
+
+    options = {
+        **dict(RECOMMENDED_OPTIONS),
+        CONF_CHAT_MODEL: "grok-4.3-latest",
+        CONF_LIVE_SEARCH: "web",
+        CONF_LIVE_SEARCH_STRATEGY: "inline",
+        CONF_SEARCH_ALLOWED_DOMAINS: "docs.x.ai",
+        CONF_SEARCH_EXCLUDED_X_HANDLES: "spam",
+        CONF_SEARCH_FROM_DATE: "2026-01-01",
+        CONF_STT_KEYTERMS: "living room, kitchen",
+        CONF_STT_VAD_THRESHOLD: 0.4,
+        CONF_TTS_VOICE: "eve",
+        CONF_BUDGET_WARN_USD: 5.0,
+    }
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="xAI Grok",
+        data={CONF_API_KEY: "device-migrate-key"},
+        options=options,
+        version=1,
+        minor_version=3,
+    )
+    entry.add_to_hass(hass)
+
+    device_registry = dr.async_get(hass)
+    device = device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, entry.entry_id)},
+        manufacturer="xAI",
+        model="Grok",
+        name="xAI Grok",
+        entry_type=dr.DeviceEntryType.SERVICE,
+    )
+    device_registry.async_update_device(
+        device.id, name_by_user="Living Room Grok"
+    )
+    device_id_before = device.id
+
+    registry = er.async_get(hass)
+    registry.async_get_or_create(
+        "conversation",
+        DOMAIN,
+        entry.entry_id,
+        config_entry=entry,
+        device_id=device_id_before,
+        suggested_object_id="xai_grok",
+    )
+
+    with _setup_patches(mock_openai_client):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    conv = next(
+        s for s in entry.subentries.values() if s.subentry_type == "conversation"
+    )
+    device_after = device_registry.async_get(device_id_before)
+    assert device_after is not None
+    assert (DOMAIN, conv.subentry_id) in device_after.identifiers
+    assert (DOMAIN, entry.entry_id) not in device_after.identifiers
+    assert device_after.name_by_user == "Living Room Grok"
+    assert device_after.config_entry_id == entry.entry_id
+    assert device_after.config_subentry_id == conv.subentry_id
+
+    # Assist filters landed on the conversation subentry; STT/TTS/budget on parent.
+    assert conv.data[CONF_SEARCH_ALLOWED_DOMAINS] == "docs.x.ai"
+    assert conv.data[CONF_SEARCH_EXCLUDED_X_HANDLES] == "spam"
+    assert conv.data[CONF_SEARCH_FROM_DATE] == "2026-01-01"
+    assert conv.data[CONF_LIVE_SEARCH_STRATEGY] == "inline"
+    assert entry.options[CONF_STT_KEYTERMS] == "living room, kitchen"
+    assert entry.options[CONF_STT_VAD_THRESHOLD] == 0.4
+    assert entry.options[CONF_TTS_VOICE] == "eve"
+    assert entry.options[CONF_BUDGET_WARN_USD] == 5.0
+
+    # Voice / sensor unique_ids remain keyed by parent entry_id.
+    assert registry.async_get_entity_id("tts", DOMAIN, f"{entry.entry_id}_tts")
+    assert registry.async_get_entity_id("stt", DOMAIN, f"{entry.entry_id}_stt")
+    assert registry.async_get_entity_id(
+        "sensor", DOMAIN, f"{entry.entry_id}_cached_tokens"
+    )
+
+
+async def test_config_flow_aborts_duplicate_api_key(
+    hass: HomeAssistant, mock_openai_client: MagicMock
+) -> None:
+    """Second parent with the same API key is rejected."""
+    from homeassistant.config_entries import SOURCE_USER
+    from homeassistant.data_entry_flow import FlowResultType
+
+    assert await async_setup_component(hass, "homeassistant", {})
+    await hass.async_block_till_done()
+
+    existing = MockConfigEntry(
+        domain=DOMAIN,
+        title="xAI Grok",
+        data={CONF_API_KEY: "same-key"},
+        options=dict(RECOMMENDED_PARENT_OPTIONS),
+        version=1,
+        minor_version=4,
+        unique_id="already",
+        subentries_data=[
+            {
+                "subentry_type": "conversation",
+                "title": "Grok Conversation",
+                "data": dict(RECOMMENDED_CONVERSATION_OPTIONS),
+                "unique_id": None,
+            }
+        ],
+    )
+    existing.add_to_hass(hass)
+
+    with (
+        patch(
+            "custom_components.grok_conversation.config_flow.validate_input",
+            return_value={"voice_ok": True, "voice_detail": "ok"},
+        ),
+        patch(
+            "custom_components.grok_conversation.config_flow.api_key_unique_id",
+            return_value="already",
+        ),
+    ):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": SOURCE_USER}
+        )
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_API_KEY: "same-key"}
+        )
+
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "already_configured"
+
+
+async def test_conversation_options_deterministic_and_selectors(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry
+) -> None:
+    """Default picks lowest subentry_id; entity/subentry overrides win."""
+    from custom_components.grok_conversation import conversation_options
+
+    first = next(
+        s
+        for s in mock_config_entry.subentries.values()
+        if s.subentry_type == "conversation"
+    )
+    # Add a second conversation with a higher/lower id by creating via API.
+    from homeassistant.config_entries import ConfigSubentry
+    from types import MappingProxyType
+
+    hass.config_entries.async_add_subentry(
+        mock_config_entry,
+        ConfigSubentry(
+            data=MappingProxyType(
+                {
+                    **dict(RECOMMENDED_CONVERSATION_OPTIONS),
+                    CONF_CHAT_MODEL: "grok-kitchen",
+                }
+            ),
+            subentry_type="conversation",
+            title="Kitchen",
+            unique_id=None,
+        ),
+    )
+    convs = sorted(
+        (
+            s
+            for s in mock_config_entry.subentries.values()
+            if s.subentry_type == "conversation"
+        ),
+        key=lambda s: s.subentry_id,
+    )
+    assert len(convs) == 2
+    default = conversation_options(mock_config_entry)
+    assert default[CONF_CHAT_MODEL] == convs[0].data[CONF_CHAT_MODEL]
+
+    picked = conversation_options(
+        mock_config_entry, conversation_subentry_id=convs[1].subentry_id
+    )
+    assert picked[CONF_CHAT_MODEL] == convs[1].data[CONF_CHAT_MODEL]
+
+    entity_id = er.async_get(hass).async_get_entity_id(
+        "conversation", DOMAIN, first.subentry_id
+    )
+    assert entity_id is not None
+    via_entity = conversation_options(
+        mock_config_entry, hass=hass, conversation_entity_id=entity_id
+    )
+    assert via_entity[CONF_CHAT_MODEL] == first.data[CONF_CHAT_MODEL]

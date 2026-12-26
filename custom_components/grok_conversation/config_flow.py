@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from types import MappingProxyType
 from typing import Any, cast
@@ -218,6 +219,11 @@ def extract_parent_options(
     return data
 
 
+def api_key_unique_id(api_key: str) -> str:
+    """Stable unique_id for an xAI API key (never store the raw key as unique_id)."""
+    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+
+
 async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str, Any]:
     """Validate the user input allows us to connect. Returns voice probe info."""
 
@@ -274,6 +280,15 @@ class OpenAIConfigFlow(ConfigFlow, domain=DOMAIN):
         except Exception:  # noqa: BLE001
             errors["base"] = "unknown"
         else:
+            await self.async_set_unique_id(
+                api_key_unique_id(user_input[CONF_API_KEY])
+            )
+            self._abort_if_unique_id_configured()
+            # Also reject legacy entries that share the key but lack unique_id.
+            for entry in self._async_current_entries():
+                if entry.data.get(CONF_API_KEY) == user_input[CONF_API_KEY]:
+                    return self.async_abort(reason="already_configured")
+
             if not info.get("voice_ok"):
                 _LOGGER.warning(
                     "xAI key valid for chat but Voice API check failed: %s",
