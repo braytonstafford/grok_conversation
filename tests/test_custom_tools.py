@@ -90,7 +90,7 @@ def test_parse_custom_tools_yaml_valid() -> None:
 
 
 def test_parse_rejects_case_variants_and_non_identifiers() -> None:
-    """Denylist/allowlist checks lowercase domain.service and reject bad ids."""
+    """Allowlist checks lowercase domain.service and reject bad ids."""
     for service in (
         "HomeAssistant.Stop",
         "homeassistant.STOP",
@@ -98,6 +98,7 @@ def test_parse_rejects_case_variants_and_non_identifiers() -> None:
         "Shell_Command.x",
         "notify.notify",
         "rest_command.x",
+        "scene.turn_on",
     ):
         assert (
             validate_custom_tools_option(

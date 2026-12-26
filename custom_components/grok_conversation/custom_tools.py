@@ -75,7 +75,9 @@ _ALLOWED_SERVICE_DOMAINS = frozenset(
         "cover",
         "climate",
         "media_player",
-        "scene",
+        # scene.turn_on can apply states to unexposed entities inside the scene
+        # (same class of indirect effect as scripts; Assist can activate exposed
+        # scenes too — we omit scene so custom tools cannot widen that surface).
         "input_boolean",
         "input_button",
         "input_number",
