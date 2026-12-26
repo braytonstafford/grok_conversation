@@ -46,6 +46,7 @@ from .const import (
     CONF_IMAGE_MODEL,
     CONF_INTERACTION_MODE,
     CONF_CODE_INTERPRETER,
+    CONF_CUSTOM_TOOLS,
     CONF_RESPONSE_MEMORY,
     CONF_LIVE_SEARCH,
     CONF_LIVE_SEARCH_STRATEGY,
@@ -85,6 +86,7 @@ from .const import (
     RECOMMENDED_IMAGE_GENERATION_MODEL,
     RECOMMENDED_INTERACTION_MODE,
     RECOMMENDED_CODE_INTERPRETER,
+    RECOMMENDED_CUSTOM_TOOLS,
     RECOMMENDED_RESPONSE_MEMORY,
     RECOMMENDED_LIVE_SEARCH,
     RECOMMENDED_LIVE_SEARCH_STRATEGY,
@@ -113,6 +115,7 @@ from .api_helpers import (
     is_chat_model_id,
     normalize_search_date,
 )
+from .custom_tools import validate_custom_tools_option
 from .voice_const import (
     CONF_ENABLE_STT,
     CONF_ENABLE_TTS,
@@ -157,6 +160,7 @@ RECOMMENDED_CONVERSATION_OPTIONS = {
     CONF_LIVE_SEARCH_STRATEGY: RECOMMENDED_LIVE_SEARCH_STRATEGY,
     CONF_CODE_INTERPRETER: RECOMMENDED_CODE_INTERPRETER,
     CONF_RESPONSE_MEMORY: RECOMMENDED_RESPONSE_MEMORY,
+    CONF_CUSTOM_TOOLS: RECOMMENDED_CUSTOM_TOOLS,
     CONF_SHOW_CITATIONS: RECOMMENDED_SHOW_CITATIONS,
     CONF_SEND_USER_NAME: RECOMMENDED_SEND_USER_NAME,
     CONF_INTERACTION_MODE: RECOMMENDED_INTERACTION_MODE,
@@ -499,6 +503,12 @@ def _validate_conversation_models(
         errors[CONF_SEARCH_FROM_DATE] = "search_date_range_invalid"
         errors[CONF_SEARCH_TO_DATE] = "search_date_range_invalid"
 
+    custom_tools_error = validate_custom_tools_option(
+        user_input.get(CONF_CUSTOM_TOOLS)
+    )
+    if custom_tools_error:
+        errors[CONF_CUSTOM_TOOLS] = custom_tools_error
+
 
 def _model_select(
     models: list[str],
@@ -802,6 +812,15 @@ def openai_config_option_schema(
                 CONF_RESPONSE_MEMORY, RECOMMENDED_RESPONSE_MEMORY
             ),
         ): bool,
+        vol.Optional(
+            CONF_CUSTOM_TOOLS,
+            description={
+                "suggested_value": options.get(
+                    CONF_CUSTOM_TOOLS, RECOMMENDED_CUSTOM_TOOLS
+                )
+            },
+            default=options.get(CONF_CUSTOM_TOOLS, RECOMMENDED_CUSTOM_TOOLS),
+        ): TextSelector(TextSelectorConfig(multiline=True)),
         vol.Optional(
             CONF_SEARCH_ALLOWED_DOMAINS,
             description={

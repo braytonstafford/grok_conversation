@@ -400,6 +400,19 @@ def format_tool(
     tool: llm.Tool, custom_serializer: Callable[[Any], Any] | None
 ) -> dict[str, Any]:
     """Format tool specification for xAI / OpenAI-compatible function calling."""
+    # Custom YAML tools already store a JSON Schema object — skip openapi convert.
+    raw_schema = getattr(tool, "parameters_json_schema", None)
+    if isinstance(raw_schema, dict):
+        schema = sanitize_tool_schema(raw_schema)
+        return {
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": tool.description or "",
+                "parameters": schema,
+            },
+        }
+
     serializer = custom_serializer or llm.selector_serializer
     try:
         if probatio is not None:
