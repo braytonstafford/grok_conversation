@@ -3,12 +3,14 @@
 Users define tools in a multiline YAML option. Each tool has a name,
 description, JSON Schema ``parameters``, and an ``action`` that is either:
 
-* ``service`` / ``script`` — call a Home Assistant service with templated
-  ``data`` / ``target``
+* ``service`` / ``script`` — call an allowlisted Home Assistant service with
+  templated ``data`` / ``target``
 * ``template`` — evaluate a Jinja ``value_template`` with the tool args
+  (``limited=True``: no state-machine / hass access)
 
 No arbitrary code. Template and service failures become tool errors for the
-model. Entity targets must be exposed to Assist.
+model. Entity targets (including area/device/label/floor expansions) must be
+exposed to Assist; targeting ``all`` is rejected.
 """
 
 from __future__ import annotations
@@ -24,6 +26,14 @@ import yaml
 from homeassistant.components.homeassistant.exposed_entities import (
     async_should_expose,
 )
+from homeassistant.const import (
+    ATTR_AREA_ID,
+    ATTR_DEVICE_ID,
+    ATTR_ENTITY_ID,
+    ATTR_FLOOR_ID,
+    ATTR_LABEL_ID,
+    ENTITY_MATCH_ALL,
+)
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import (
     HomeAssistantError,
@@ -31,6 +41,10 @@ from homeassistant.exceptions import (
     TemplateError,
 )
 from homeassistant.helpers import llm
+from homeassistant.helpers.target import (
+    TargetSelection,
+    async_extract_referenced_entity_ids,
+)
 from homeassistant.helpers.template import Template
 
 from .const import DOMAIN, LOGGER
@@ -45,30 +59,120 @@ ToolResult = getattr(llm, "ToolResult", None)
 # Soft caps so a bad paste cannot blow up options / the model prompt.
 CUSTOM_TOOLS_MAX_BYTES = 32_768
 CUSTOM_TOOLS_MAX_COUNT = 32
+CUSTOM_TOOLS_MAX_DESCRIPTION = 1024  # 1 KB
+CUSTOM_TOOLS_MAX_NAME = 64
+CUSTOM_TOOLS_MAX_SCHEMA_BYTES = 16_384
 _TOOL_NAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]{0,63}$")
+_SERVICE_ID_RE = re.compile(r"^[a-z0-9_]+$")
 
-# Domains / services that must never be reachable via custom tools.
-_BLOCKED_DOMAINS = frozenset(
+# Conservative allowlist of domains that custom service/script actions may call.
+# ``script`` is further limited to exposed ``script.<object_id>`` entities.
+_ALLOWED_SERVICE_DOMAINS = frozenset(
     {
-        "python_script",
-        "shell_command",
-        "hassio",
-        "ssh",
-        "command_line",
-        "pyscript",
+        "light",
+        "switch",
+        "fan",
+        "cover",
+        "climate",
+        "media_player",
+        "scene",
+        "input_boolean",
+        "input_button",
+        "input_number",
+        "input_select",
+        "input_text",
+        "input_datetime",
+        "counter",
+        "timer",
+        "vacuum",
+        "lock",
+        "number",
+        "select",
+        "button",
+        "humidifier",
+        "water_heater",
+        "valve",
+        "siren",
+        "script",
     }
 )
-_BLOCKED_SERVICES = frozenset(
+
+# Built-in Assist / LLM / xAI tool names (matched case-insensitively).
+_RESERVED_TOOL_NAMES_LOWER = frozenset(
+    n.lower()
+    for n in (
+        "HassTurnOn",
+        "HassTurnOff",
+        "HassToggle",
+        "HassCancelAllTimers",
+        "HassStartTimer",
+        "HassCancelTimer",
+        "HassIncreaseTimer",
+        "HassDecreaseTimer",
+        "HassPauseTimer",
+        "HassUnpauseTimer",
+        "HassLightSet",
+        "HassClimateSetTemperature",
+        "HassMediaSearchAndPlay",
+        "HassMediaPause",
+        "HassMediaUnpause",
+        "HassMediaNext",
+        "HassMediaPrevious",
+        "HassSetVolume",
+        "HassListAddItem",
+        "HassListCompleteItem",
+        "GetDateTime",
+        "GetLiveContext",
+        # xAI / integration server tools
+        "web_search",
+        "x_search",
+        "code_interpreter",
+    )
+)
+
+_ALLOWED_JSON_TYPES = frozenset(
+    {"string", "integer", "number", "boolean", "object", "array", "null"}
+)
+_PARAM_ROOT_KEYS = frozenset(
     {
-        ("homeassistant", "restart"),
-        ("homeassistant", "stop"),
-        ("homeassistant", "reload_all"),
-        ("homeassistant", "reload_core_config"),
-        ("homeassistant", "reload_custom_components"),
-        ("recorder", "purge"),
-        ("recorder", "purge_entities"),
-        ("persistent_notification", "create"),
+        "type",
+        "properties",
+        "required",
+        "additionalProperties",
+        "description",
+        "title",
+        "$schema",
     }
+)
+_PROP_KEYS = frozenset(
+    {
+        "type",
+        "description",
+        "title",
+        "enum",
+        "default",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "format",
+        "items",
+        "properties",
+        "required",
+        "additionalProperties",
+        "minItems",
+        "maxItems",
+    }
+)
+_TARGET_KEYS = (
+    ATTR_ENTITY_ID,
+    ATTR_DEVICE_ID,
+    ATTR_AREA_ID,
+    ATTR_FLOOR_ID,
+    ATTR_LABEL_ID,
 )
 
 ACTION_SERVICE = "service"
@@ -101,6 +205,96 @@ def _empty_parameters_schema() -> Any:
     if probatio is not None:
         return probatio.Schema({})
     return vol.Schema({})
+
+
+def _is_reserved_tool_name(name: str) -> bool:
+    """True when ``name`` collides with a built-in Assist / search / CI tool.
+
+    Matching is case-insensitive. Also rejects ``Hass*`` and ``intent__*``.
+    """
+    lower = name.lower()
+    if lower in _RESERVED_TOOL_NAMES_LOWER:
+        return True
+    if lower.startswith("hass"):
+        return True
+    if lower.startswith(
+        ("intent__", "script__", "llm__", "todo__", "calendar__")
+    ):
+        return True
+    return False
+
+
+def _validate_parameters_schema(
+    prefix: str, name: str, parameters: dict[str, Any]
+) -> dict[str, Any]:
+    """Validate and normalize a JSON Schema object for tool parameters."""
+    raw_size = len(
+        yaml.safe_dump(parameters, default_flow_style=False, allow_unicode=True).encode(
+            "utf-8"
+        )
+    )
+    if raw_size > CUSTOM_TOOLS_MAX_SCHEMA_BYTES:
+        raise CustomToolsValidationError(
+            f"{prefix} ('{name}'): parameters schema exceeds "
+            f"{CUSTOM_TOOLS_MAX_SCHEMA_BYTES} bytes.",
+        )
+    if parameters.get("type", "object") != "object":
+        raise CustomToolsValidationError(
+            f"{prefix} ('{name}'): parameters.type must be 'object'.",
+        )
+    unknown = set(parameters) - _PARAM_ROOT_KEYS
+    if unknown:
+        raise CustomToolsValidationError(
+            f"{prefix} ('{name}'): unsupported parameters keys: "
+            f"{', '.join(sorted(unknown))}.",
+        )
+    params = copy.deepcopy(parameters)
+    params.setdefault("type", "object")
+    params.setdefault("properties", {})
+    if not isinstance(params["properties"], dict):
+        raise CustomToolsValidationError(
+            f"{prefix} ('{name}'): parameters.properties must be a mapping.",
+        )
+    for prop_name, prop_schema in params["properties"].items():
+        if not isinstance(prop_name, str) or not prop_name:
+            raise CustomToolsValidationError(
+                f"{prefix} ('{name}'): property names must be non-empty strings.",
+            )
+        if not isinstance(prop_schema, dict):
+            raise CustomToolsValidationError(
+                f"{prefix} ('{name}'): property '{prop_name}' must be a mapping.",
+            )
+        unknown_prop = set(prop_schema) - _PROP_KEYS
+        if unknown_prop:
+            raise CustomToolsValidationError(
+                f"{prefix} ('{name}'): unsupported keys on property "
+                f"'{prop_name}': {', '.join(sorted(unknown_prop))}.",
+            )
+        prop_type = prop_schema.get("type")
+        if prop_type is not None and prop_type not in _ALLOWED_JSON_TYPES:
+            raise CustomToolsValidationError(
+                f"{prefix} ('{name}'): property '{prop_name}' has invalid "
+                f"type {prop_type!r}.",
+            )
+        if "enum" in prop_schema and not isinstance(prop_schema["enum"], list):
+            raise CustomToolsValidationError(
+                f"{prefix} ('{name}'): property '{prop_name}' enum must be a list.",
+            )
+    required = params.get("required")
+    if required is not None:
+        if not isinstance(required, list) or not all(
+            isinstance(item, str) for item in required
+        ):
+            raise CustomToolsValidationError(
+                f"{prefix} ('{name}'): parameters.required must be a list of strings.",
+            )
+        missing = [item for item in required if item not in params["properties"]]
+        if missing:
+            raise CustomToolsValidationError(
+                f"{prefix} ('{name}'): required lists unknown properties: "
+                f"{', '.join(missing)}.",
+            )
+    return params
 
 
 def parse_custom_tools_yaml(raw: str | None) -> list[CustomToolDefinition]:
@@ -141,6 +335,7 @@ def parse_custom_tools_yaml(raw: str | None) -> list[CustomToolDefinition]:
         )
 
     seen: set[str] = set()
+    seen_lower: set[str] = set()
     result: list[CustomToolDefinition] = []
     for index, item in enumerate(loaded):
         prefix = f"Tool #{index + 1}"
@@ -152,33 +347,38 @@ def parse_custom_tools_yaml(raw: str | None) -> list[CustomToolDefinition]:
                 f"{prefix}: 'name' must match {_TOOL_NAME_RE.pattern} "
                 "(letter first, then letters/digits/underscore, max 64).",
             )
-        if name in seen:
+        if len(name) > CUSTOM_TOOLS_MAX_NAME:
+            raise CustomToolsValidationError(
+                f"{prefix}: name exceeds {CUSTOM_TOOLS_MAX_NAME} characters.",
+            )
+        if _is_reserved_tool_name(name):
+            raise CustomToolsValidationError(
+                f"{prefix}: name '{name}' is reserved for built-in Assist / "
+                "search / code tools.",
+                error_key="custom_tools_reserved_name",
+            )
+        if name in seen or name.lower() in seen_lower:
             raise CustomToolsValidationError(
                 f"Duplicate custom tool name '{name}'.",
             )
         seen.add(name)
+        seen_lower.add(name.lower())
         description = item.get("description")
         if not isinstance(description, str) or not description.strip():
             raise CustomToolsValidationError(
                 f"{prefix} ('{name}'): 'description' must be a non-empty string.",
+            )
+        if len(description) > CUSTOM_TOOLS_MAX_DESCRIPTION:
+            raise CustomToolsValidationError(
+                f"{prefix} ('{name}'): description exceeds "
+                f"{CUSTOM_TOOLS_MAX_DESCRIPTION} characters.",
             )
         parameters = item.get("parameters")
         if not isinstance(parameters, dict):
             raise CustomToolsValidationError(
                 f"{prefix} ('{name}'): 'parameters' must be a JSON Schema object.",
             )
-        if parameters.get("type", "object") != "object":
-            raise CustomToolsValidationError(
-                f"{prefix} ('{name}'): parameters.type must be 'object'.",
-            )
-        # Normalize a usable object schema for the model.
-        params = copy.deepcopy(parameters)
-        params.setdefault("type", "object")
-        params.setdefault("properties", {})
-        if not isinstance(params["properties"], dict):
-            raise CustomToolsValidationError(
-                f"{prefix} ('{name}'): parameters.properties must be a mapping.",
-            )
+        params = _validate_parameters_schema(prefix, name, parameters)
 
         action = item.get("action")
         if not isinstance(action, dict):
@@ -203,6 +403,31 @@ def parse_custom_tools_yaml(raw: str | None) -> list[CustomToolDefinition]:
     return result
 
 
+def _normalize_service_parts(
+    domain: str | None, service: str | None
+) -> tuple[str | None, str | None]:
+    """Lowercase + strip domain/service; reject non [a-z0-9_] identifiers."""
+    if domain is None or service is None:
+        return None, None
+    if not isinstance(domain, str) or not isinstance(service, str):
+        return None, None
+    domain_n = domain.strip().lower()
+    service_n = service.strip().lower()
+    if not _SERVICE_ID_RE.match(domain_n) or not _SERVICE_ID_RE.match(service_n):
+        return None, None
+    return domain_n, service_n
+
+
+def _is_allowed_service(domain: str, service: str) -> bool:
+    """True when domain is on the conservative allowlist."""
+    if domain not in _ALLOWED_SERVICE_DOMAINS:
+        return False
+    # script.reload is never allowed even though script domain is.
+    if domain == "script" and service == "reload":
+        return False
+    return True
+
+
 def _validate_action(
     prefix: str, name: str, action_type: str, action: dict[str, Any]
 ) -> None:
@@ -221,12 +446,13 @@ def _validate_action(
         raise CustomToolsValidationError(
             f"{prefix} ('{name}'): {action_type} action requires "
             "'service' as 'domain.service', or 'domain'+'service' "
-            "(script actions may use 'script: script.my_script').",
+            "(script actions may use 'script: script.my_script'). "
+            "Domain and service must be lowercase [a-z0-9_] identifiers.",
         )
-    if domain in _BLOCKED_DOMAINS or (domain, service) in _BLOCKED_SERVICES:
+    if not _is_allowed_service(domain, service):
         raise CustomToolsValidationError(
             f"{prefix} ('{name}'): service '{domain}.{service}' is not "
-            "allowed for custom tools.",
+            "on the custom-tools allowlist.",
             error_key="custom_tools_blocked_service",
         )
     for key in ("data", "target"):
@@ -237,45 +463,52 @@ def _validate_action(
                 f"{prefix} ('{name}'): action.{key} must be a mapping, "
                 "list, or template string.",
             )
+        if isinstance(action.get(key), dict):
+            _reject_match_all_in_mapping(prefix, name, action[key])
+
+
+def _reject_match_all_in_mapping(
+    prefix: str, name: str, mapping: dict[str, Any]
+) -> None:
+    """Reject ENTITY_MATCH_ALL / 'all' in target-like mappings at config time."""
+    for key in _TARGET_KEYS:
+        if key not in mapping:
+            continue
+        try:
+            _reject_match_all(mapping[key])
+        except HomeAssistantError as err:
+            raise CustomToolsValidationError(
+                f"{prefix} ('{name}'): {err}",
+            ) from err
 
 
 def _resolve_service(
     action: dict[str, Any], action_type: str
 ) -> tuple[str | None, str | None]:
-    """Return (domain, service) for a service/script action."""
+    """Return normalized (domain, service) for a service/script action."""
     if action_type == ACTION_SCRIPT:
         script_ref = action.get("script") or action.get("entity_id")
         if isinstance(script_ref, str) and script_ref.strip():
             script_id = script_ref.strip()
             if "." in script_id:
                 domain, object_id = script_id.split(".", 1)
-                if domain == "script":
-                    return "script", object_id
+                if domain.strip().lower() == "script":
+                    return _normalize_service_parts("script", object_id)
             else:
-                return "script", script_id
-        # Fall through to generic service fields.
+                return _normalize_service_parts("script", script_id)
 
     service = action.get("service")
     if isinstance(service, str) and "." in service:
         domain, svc = service.split(".", 1)
-        return domain.strip() or None, svc.strip() or None
+        return _normalize_service_parts(domain, svc)
     domain = action.get("domain")
-    svc = action.get("service") if not (
-        isinstance(service, str) and "." in service
-    ) else None
-    if isinstance(domain, str) and isinstance(svc, str) and "." not in svc:
-        return domain.strip() or None, svc.strip() or None
     if isinstance(domain, str) and isinstance(service, str) and "." not in service:
-        return domain.strip() or None, service.strip() or None
+        return _normalize_service_parts(domain, service)
     return None, None
 
 
 def validate_custom_tools_option(raw: str | None) -> str | None:
-    """Validate option text; return an error key or None when valid.
-
-    Empty string is valid (feature off). On structural errors returns a
-    stable error key for the config flow; the exception message is logged.
-    """
+    """Validate option text; return an error key or None when valid."""
     try:
         parse_custom_tools_yaml(raw)
     except CustomToolsValidationError as err:
@@ -285,12 +518,14 @@ def validate_custom_tools_option(raw: str | None) -> str | None:
 
 
 def _render_templates(value: Any, hass: HomeAssistant, variables: dict[str, Any]) -> Any:
-    """Recursively render string templates inside data/target structures."""
+    """Recursively render string templates with ``limited=True`` (no hass/states)."""
     if isinstance(value, Template):
-        return value.async_render(variables, parse_result=True)
+        return value.async_render(variables, parse_result=True, limited=True)
     if isinstance(value, str):
         if "{{" in value or "{%" in value:
-            return Template(value, hass).async_render(variables, parse_result=True)
+            return Template(value, hass).async_render(
+                variables, parse_result=True, limited=True
+            )
         return value
     if isinstance(value, dict):
         return {
@@ -302,28 +537,84 @@ def _render_templates(value: Any, hass: HomeAssistant, variables: dict[str, Any]
     return value
 
 
-def _collect_entity_ids(value: Any, found: set[str]) -> None:
-    """Collect entity_id strings from rendered target/data structures."""
-    if isinstance(value, str) and "." in value and " " not in value.strip():
-        # Heuristic: domain.object_id
-        domain = value.split(".", 1)[0]
-        if domain.isidentifier() and domain.islower():
-            found.add(value)
-        return
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if key in ("entity_id", "entity_ids") and isinstance(item, str):
-                found.add(item)
-            elif key in ("entity_id", "entity_ids") and isinstance(item, list):
-                for entry in item:
-                    if isinstance(entry, str):
-                        found.add(entry)
-            else:
-                _collect_entity_ids(item, found)
-        return
+def _reject_match_all(value: Any) -> None:
+    """Reject HA's ENTITY_MATCH_ALL ('all') in any casing."""
+    if isinstance(value, str) and value.strip().lower() == ENTITY_MATCH_ALL:
+        raise HomeAssistantError(
+            "Targeting 'all' entities is not allowed for custom tools."
+        )
     if isinstance(value, list):
         for item in value:
-            _collect_entity_ids(item, found)
+            _reject_match_all(item)
+
+
+def _merge_target_selectors(
+    *sources: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Collect entity/device/area/floor/label selectors from target and data."""
+    combined: dict[str, Any] = {}
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for key in _TARGET_KEYS:
+            if key not in source:
+                continue
+            _reject_match_all(source[key])
+            combined[key] = source[key]
+    return combined
+
+
+def _resolve_target_entity_ids(
+    hass: HomeAssistant, *sources: dict[str, Any] | None
+) -> set[str]:
+    """Expand area/device/label/floor/entity targets to concrete entity ids."""
+    combined = _merge_target_selectors(*sources)
+    if not combined:
+        return set()
+    selected = async_extract_referenced_entity_ids(
+        hass, TargetSelection(combined), expand_group=True
+    )
+    return set(selected.referenced) | set(selected.indirectly_referenced)
+
+
+def _ensure_entities_exposed(
+    hass: HomeAssistant, entity_ids: set[str], assistant: str
+) -> list[str]:
+    """Require every entity to exist and be exposed to Assist.
+
+    Raises when the set is empty after filtering, or any entity is missing /
+    unexposed.
+    """
+    if not entity_ids:
+        raise HomeAssistantError(
+            "No entities matched the custom tool target (or none are exposed)."
+        )
+    exposed: list[str] = []
+    for entity_id in sorted(entity_ids):
+        entity_id = entity_id.strip()
+        if not entity_id:
+            continue
+        if not hass.states.get(entity_id):
+            raise HomeAssistantError(f"Entity '{entity_id}' not found.")
+        try:
+            is_exposed = async_should_expose(hass, assistant, entity_id)
+        except Exception:  # noqa: BLE001
+            LOGGER.debug(
+                "Exposure check unavailable for %s; denying custom tool",
+                entity_id,
+                exc_info=True,
+            )
+            is_exposed = False
+        if not is_exposed:
+            raise HomeAssistantError(
+                f"Entity '{entity_id}' is not exposed to Assist."
+            )
+        exposed.append(entity_id)
+    if not exposed:
+        raise HomeAssistantError(
+            "No entities matched the custom tool target (or none are exposed)."
+        )
+    return exposed
 
 
 def _validate_tool_args(
@@ -358,16 +649,10 @@ def _validate_tool_args(
             continue
         expected = prop.get("type")
         if expected in type_map and not isinstance(value, type_map[expected]):
-            # Allow bool to fail isinstance(int) checks on older Python; ints
-            # are accepted for "number".
             if expected == "number" and isinstance(value, bool):
-                raise HomeAssistantError(
-                    f"Argument '{key}' must be a number."
-                )
+                raise HomeAssistantError(f"Argument '{key}' must be a number.")
             if expected == "integer" and isinstance(value, bool):
-                raise HomeAssistantError(
-                    f"Argument '{key}' must be an integer."
-                )
+                raise HomeAssistantError(f"Argument '{key}' must be an integer.")
             if expected == "number" and isinstance(value, (int, float)):
                 continue
             raise HomeAssistantError(
@@ -381,6 +666,11 @@ def _tool_result(data: dict[str, Any]) -> Any:
     return data
 
 
+def _strip_target_keys(data: dict[str, Any]) -> dict[str, Any]:
+    """Remove target selector keys from service data (moved to target=)."""
+    return {key: value for key, value in data.items() if key not in _TARGET_KEYS}
+
+
 class CustomYamlTool(llm.Tool):
     """llm.Tool backed by a validated custom YAML definition."""
 
@@ -391,7 +681,6 @@ class CustomYamlTool(llm.Tool):
         self.parameters_json_schema = definition.parameters
         self.integration = DOMAIN
         self._action = definition.action
-        # 2026.10+ ToolAnnotations when available
         annotations_cls = getattr(llm, "ToolAnnotations", None)
         if annotations_cls is not None:
             action_type = definition.action.get("type")
@@ -426,9 +715,10 @@ class CustomYamlTool(llm.Tool):
     async def _run_template(
         self, hass: HomeAssistant, tool_input: llm.ToolInput
     ) -> Any:
+        # limited=True: format/transform tool arguments only — no states()/hass.
         template = Template(str(self._action["value_template"]), hass)
         rendered = template.async_render(
-            dict(tool_input.tool_args), parse_result=True
+            dict(tool_input.tool_args), parse_result=True, limited=True
         )
         if isinstance(rendered, dict):
             return _tool_result(rendered)
@@ -443,10 +733,13 @@ class CustomYamlTool(llm.Tool):
         action_type = str(self._action.get("type"))
         domain, service = _resolve_service(self._action, action_type)
         if not domain or not service:
-            raise HomeAssistantError("Custom tool service is not configured.")
-        if domain in _BLOCKED_DOMAINS or (domain, service) in _BLOCKED_SERVICES:
             raise HomeAssistantError(
-                f"Service {domain}.{service} is not allowed for custom tools."
+                "Custom tool service is not configured or uses an invalid "
+                "domain/service id."
+            )
+        if not _is_allowed_service(domain, service):
+            raise HomeAssistantError(
+                f"Service {domain}.{service} is not on the custom-tools allowlist."
             )
 
         variables = dict(tool_input.tool_args)
@@ -460,43 +753,35 @@ class CustomYamlTool(llm.Tool):
             raise HomeAssistantError("Rendered action.data must be a mapping.")
         if target and not isinstance(target, dict):
             raise HomeAssistantError("Rendered action.target must be a mapping.")
+        target_dict = target if isinstance(target, dict) else {}
 
-        entity_ids: set[str] = set()
-        _collect_entity_ids(target, entity_ids)
-        _collect_entity_ids(data, entity_ids)
-        # Script entity itself must be exposed when calling script.<name>.
+        had_selectors = bool(_merge_target_selectors(target_dict, data))
+        entity_ids = _resolve_target_entity_ids(hass, target_dict, data)
         if action_type == ACTION_SCRIPT:
             entity_ids.add(f"script.{service}")
+            had_selectors = True
 
         assistant = llm_context.assistant or "conversation"
-        for entity_id in sorted(entity_ids):
-            if not hass.states.get(entity_id):
-                # Missing entity: still block rather than call blindly.
-                raise HomeAssistantError(f"Entity '{entity_id}' not found.")
-            try:
-                exposed = async_should_expose(hass, assistant, entity_id)
-            except Exception:  # noqa: BLE001 — expose helper may be unavailable
-                LOGGER.debug(
-                    "Exposure check unavailable for %s; denying custom tool",
-                    entity_id,
-                    exc_info=True,
-                )
-                exposed = False
-            if not exposed:
-                raise HomeAssistantError(
-                    f"Entity '{entity_id}' is not exposed to Assist."
-                )
+        if had_selectors or entity_ids:
+            exposed = _ensure_entities_exposed(hass, entity_ids, assistant)
+        else:
+            # No entity targeting — still blocked for most allowlisted services
+            # that require a target; HA will validate. Script-without-entity is
+            # not reachable because ACTION_SCRIPT always adds the script entity.
+            exposed = []
 
-        service_data = dict(data)
+        service_data = _strip_target_keys(dict(data))
         call_kwargs: dict[str, Any] = {
             "blocking": True,
             "context": llm_context.context,
         }
-        if isinstance(target, dict) and target:
-            call_kwargs["target"] = target
+        if exposed:
+            call_kwargs["target"] = {ATTR_ENTITY_ID: exposed}
+        elif had_selectors:
+            raise HomeAssistantError(
+                "No entities matched the custom tool target (or none are exposed)."
+            )
 
-        # Prefer return_response when the service supports it; fall back for
-        # actions that do not (e.g. light.turn_on).
         try:
             response = await hass.services.async_call(
                 domain,
@@ -565,12 +850,20 @@ def attach_custom_tools_to_chat_log(
     if not tools:
         return
     existing_names = set()
+    existing_lower = set()
     if chat_log.llm_api is not None:
         existing_names = {tool.name for tool in chat_log.llm_api.tools}
-        # Skip duplicates so Assist tools win on name collisions.
-        to_add = [tool for tool in tools if tool.name not in existing_names]
-        if not to_add:
-            return
+        existing_lower = {name.lower() for name in existing_names}
+    to_add = [
+        tool
+        for tool in tools
+        if tool.name not in existing_names
+        and tool.name.lower() not in existing_lower
+        and not _is_reserved_tool_name(tool.name)
+    ]
+    if not to_add:
+        return
+    if chat_log.llm_api is not None:
         chat_log.llm_api.tools.extend(to_add)
         return
 
@@ -586,5 +879,5 @@ def attach_custom_tools_to_chat_log(
         api=api,
         api_prompt="Custom Home Assistant tools are available.",
         llm_context=context,
-        tools=list(tools),
+        tools=list(to_add),
     )

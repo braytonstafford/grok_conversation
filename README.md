@@ -74,10 +74,10 @@ Opt-in per conversation subentry (**Configure → Server-side conversation memor
 
 Opt-in per conversation subentry (**Configure → Custom tools (YAML)**). Paste a YAML list of tools Grok can call **alongside** Assist tools. Leave empty to disable. Each tool needs `name`, `description`, JSON Schema `parameters`, and an `action`:
 
-- `service` / `script` — call a Home Assistant service with Jinja-templated `data` / `target` (arguments are template variables)
-- `template` — evaluate a Jinja `value_template` with the tool arguments and return the result
+- `service` / `script` — call an **allowlisted** Home Assistant service with Jinja-templated `data` / `target` (arguments are template variables). Allowed domains: `light`, `switch`, `fan`, `cover`, `climate`, `media_player`, `scene`, `input_*`, `counter`, `timer`, `vacuum`, `lock`, `number`, `select`, `button`, `humidifier`, `water_heater`, `valve`, `siren`, and exposed `script.*` only.
+- `template` — evaluate a **limited** Jinja `value_template` with the tool arguments (formats/transforms args only — **no** `states()` / hass access)
 
-Entity targets must be **exposed to Assist**. Dangerous domains (`shell_command`, `python_script`, `hassio`, …) and a small denylist of services are rejected in the config flow. Template/service failures are returned to the model as tool errors (no arbitrary code execution). Custom tool specs are included in the response-memory fingerprint.
+Entity, area, device, label, and floor targets are resolved with HA’s target helpers; **every** resolved entity must be **exposed to Assist**, or the call is denied. Targeting `all` is rejected. Domain/service ids are lowercased and must be plain `[a-z0-9_]+`. Reserved names (`Hass*`, `intent__*`, `GetLiveContext`, `web_search`, `x_search`, `code_interpreter`, …) are rejected. Template/service failures return to the model as tool errors. Custom tool specs are included in the response-memory fingerprint.
 
 ```yaml
 - name: set_porch_brightness
@@ -98,14 +98,17 @@ Entity targets must be **exposed to Assist**. Dangerous domains (`shell_command`
     data:
       brightness: "{{ brightness }}"
 
-- name: indoor_temp
-  description: Read the living-room temperature sensor
+- name: format_greeting
+  description: Build a short greeting from a name argument
   parameters:
     type: object
-    properties: {}
+    properties:
+      name:
+        type: string
+    required: [name]
   action:
     type: template
-    value_template: "{{ states('sensor.living_room_temperature') }}"
+    value_template: "Hello, {{ name }}!"
 ```
 
 ### Attachments (images + documents)
