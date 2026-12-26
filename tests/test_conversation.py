@@ -97,7 +97,35 @@ def _tool_call_delta(
     return tc
 
 
-async def _completion_to_stream(response: Any):
+class ClosableStream:
+    """Async iterator wrapper that records ``close()`` (mirrors OpenAI AsyncStream)."""
+
+    def __init__(self, agen: Any) -> None:
+        self._agen = agen
+        self.closed = False
+        self.close_calls = 0
+
+    def __aiter__(self) -> ClosableStream:
+        return self
+
+    async def __anext__(self) -> Any:
+        return await self._agen.__anext__()
+
+    async def close(self) -> None:
+        self.closed = True
+        self.close_calls += 1
+        aclose = getattr(self._agen, "aclose", None)
+        if aclose is not None:
+            await aclose()
+
+    async def __aenter__(self) -> ClosableStream:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.close()
+
+
+async def _completion_to_agen(response: Any):
     """Yield streaming chunks that reconstruct a full mock completion."""
     message = response.choices[0].message
     text = message.content or ""
@@ -138,19 +166,36 @@ async def _completion_to_stream(response: Any):
         yield _chunk(usage=response.usage)
 
 
+def _completion_to_stream(response: Any) -> ClosableStream:
+    """Return a closable stream reconstructing ``response``."""
+    return ClosableStream(_completion_to_agen(response))
+
+
 def _streaming_create_mock(sequence: Sequence[Any]) -> AsyncMock:
-    """Mock create() that streams when ``stream=True`` (Assist path)."""
+    """Mock create() that streams when ``stream=True`` (Assist path).
+
+    Stream returns are ``ClosableStream`` instances collected on
+    ``mock.stream_returns`` so tests can assert ``close()`` was called.
+    """
     items = list(sequence)
+    streams: list[ClosableStream] = []
 
     async def _create(**kwargs: Any) -> Any:
         item = items.pop(0)
         if isinstance(item, BaseException):
             raise item
         if kwargs.get("stream"):
-            return _completion_to_stream(item)
+            if isinstance(item, ClosableStream):
+                streams.append(item)
+                return item
+            wrapped = _completion_to_stream(item)
+            streams.append(wrapped)
+            return wrapped
         return item
 
-    return AsyncMock(side_effect=_create)
+    mock = AsyncMock(side_effect=_create)
+    mock.stream_returns = streams
+    return mock
 
 
 class _RecordingTool(llm.Tool):

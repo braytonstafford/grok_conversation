@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import openai
 import pytest
 from homeassistant.components import conversation
 from homeassistant.components.conversation.chat_log import ChatLog
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import llm
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -19,6 +22,7 @@ from custom_components.grok_conversation.api_helpers import (
 from custom_components.grok_conversation.const import (
     CONF_CHAT_MODEL,
     CONF_FALLBACK_MODEL,
+    DOMAIN,
 )
 from custom_components.grok_conversation.entity import (
     ChatCompletionStreamState,
@@ -27,6 +31,7 @@ from custom_components.grok_conversation.entity import (
 from custom_components.grok_conversation.exceptions import TokenLengthExceededError
 
 from test_conversation import (
+    ClosableStream,
     _RecordingTool,
     _chunk,
     _completion_response,
@@ -78,6 +83,34 @@ async def test_non_stream_helper_unchanged() -> None:
     assert kwargs["extra_body"]["prompt_cache_key"] == "old-conv"
 
 
+def _parse_tool_calls(
+    tool_calls: Any,
+) -> tuple[list[llm.ToolInput], dict[str, dict[str, Any]]]:
+    """Parse accumulated OpenAI-style tool calls like the entity helper."""
+    ha: list[llm.ToolInput] = []
+    errors: dict[str, dict[str, Any]] = {}
+    for tc in tool_calls:
+        raw = tc.function.arguments or "{}"
+        try:
+            args = json.loads(raw)
+        except json.JSONDecodeError as err:
+            errors[tc.id] = {
+                "error": f"Invalid tool arguments JSON: {err}",
+                "raw_arguments": raw,
+            }
+            args = {}
+        if not isinstance(args, dict):
+            errors[tc.id] = {
+                "error": "Invalid tool arguments JSON: expected object",
+                "raw_arguments": raw,
+            }
+            args = {}
+        ha.append(
+            llm.ToolInput(id=tc.id, tool_name=tc.function.name, tool_args=args)
+        )
+    return ha, errors
+
+
 async def test_transform_accumulates_fragmented_tool_arguments() -> None:
     """Tool-call argument fragments across chunks become one ToolInput."""
 
@@ -99,26 +132,12 @@ async def test_transform_accumulates_fragmented_tool_arguments() -> None:
         usage.completion_tokens = 2
         yield _chunk(usage=usage)
 
-    def _parse(tool_calls: Any) -> tuple[list[llm.ToolInput], dict[str, dict]]:
-        ha: list[llm.ToolInput] = []
-        for tc in tool_calls:
-            import json
-
-            ha.append(
-                llm.ToolInput(
-                    id=tc.id,
-                    tool_name=tc.function.name,
-                    tool_args=json.loads(tc.function.arguments),
-                )
-            )
-        return ha, {}
-
     state = ChatCompletionStreamState()
     deltas = [
         d
         async for d in transform_chat_completion_stream(
             _stream(),
-            parse_tool_calls=_parse,
+            parse_tool_calls=_parse_tool_calls,
             state=state,
         )
     ]
@@ -128,6 +147,50 @@ async def test_transform_accumulates_fragmented_tool_arguments() -> None:
     assert deltas[1]["tool_calls"][0].tool_args == {"action": "turn_on"}
     assert state.finish_reason == "tool_calls"
     assert state.usage.prompt_tokens == 3
+
+
+async def test_transform_interleaved_parallel_tool_call_fragments() -> None:
+    """Interleaved fragments for two tool indexes reassemble both calls."""
+
+    async def _stream():
+        # Opening metadata for both tools, then interleaved argument pieces.
+        yield _chunk(
+            tool_calls=[
+                _tool_call_delta(
+                    0, call_id="call_a", name="test_light", arguments='{"action":'
+                )
+            ]
+        )
+        yield _chunk(
+            tool_calls=[
+                _tool_call_delta(
+                    1, call_id="call_b", name="test_light", arguments='{"action":'
+                )
+            ]
+        )
+        yield _chunk(tool_calls=[_tool_call_delta(1, arguments='"off"}')])
+        yield _chunk(tool_calls=[_tool_call_delta(0, arguments='"on"}')])
+        yield _chunk(finish_reason="tool_calls")
+
+    state = ChatCompletionStreamState()
+    deltas = [
+        d
+        async for d in transform_chat_completion_stream(
+            _stream(),
+            parse_tool_calls=_parse_tool_calls,
+            state=state,
+        )
+    ]
+    tool_delta = next(d for d in deltas if d.get("tool_calls"))
+    by_id = {c.id: c.tool_args for c in tool_delta["tool_calls"]}
+    assert by_id == {
+        "call_a": {"action": "on"},
+        "call_b": {"action": "off"},
+    }
+    assert [tc.function.arguments for tc in state.raw_tool_calls] == [
+        '{"action":"on"}',
+        '{"action":"off"}',
+    ]
 
 
 async def test_transform_parse_error_yields_external_tool_result() -> None:
@@ -146,29 +209,12 @@ async def test_transform_parse_error_yields_external_tool_result() -> None:
         )
         yield _chunk(finish_reason="tool_calls")
 
-    def _parse(tool_calls: Any) -> tuple[list[llm.ToolInput], dict[str, dict]]:
-        ha: list[llm.ToolInput] = []
-        errors: dict[str, dict] = {}
-        for tc in tool_calls:
-            errors[tc.id] = {
-                "error": "Invalid tool arguments JSON: Expecting property name",
-                "raw_arguments": tc.function.arguments,
-            }
-            ha.append(
-                llm.ToolInput(
-                    id=tc.id,
-                    tool_name=tc.function.name,
-                    tool_args={},
-                )
-            )
-        return ha, errors
-
     state = ChatCompletionStreamState()
     deltas = [
         d
         async for d in transform_chat_completion_stream(
             _stream(),
-            parse_tool_calls=_parse,
+            parse_tool_calls=_parse_tool_calls,
             state=state,
         )
     ]
@@ -237,6 +283,46 @@ async def test_streaming_content_deltas_reach_listener(
     create_kwargs = mock_openai_client.chat.completions.create.await_args.kwargs
     assert create_kwargs["stream"] is True
     assert create_kwargs["stream_options"] == {"include_usage": True}
+    streams = mock_openai_client.chat.completions.create.stream_returns
+    assert streams and all(s.closed for s in streams)
+
+
+async def test_streaming_records_usage_and_cached_tokens(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Streamed usage chunk (including cached tokens) reaches UsageTracker."""
+    entity = _conversation_entity(hass, mock_config_entry)
+    resp = _completion_response("Cached reply.")
+    resp.usage.prompt_tokens = 40
+    resp.usage.completion_tokens = 6
+    resp.usage.prompt_tokens_details = MagicMock(cached_tokens=14)
+    mock_openai_client.chat.completions.create = _streaming_create_mock([resp])
+
+    tracker = hass.data[DOMAIN][mock_config_entry.entry_id]["usage"]
+    before_prompt = tracker.snapshot.prompt_tokens
+    before_cached = tracker.snapshot.cached_tokens
+
+    chat_log = ChatLog(hass=hass, conversation_id="conv-stream-usage")
+    chat_log.async_add_user_content(conversation.UserContent(content="Hi"))
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log,
+        model="grok-4.3-latest",
+        options={CONF_CHAT_MODEL: "grok-4.3-latest", CONF_FALLBACK_MODEL: ""},
+        messages=[
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Hi"},
+        ],
+        agent_id=entity.entity_id,
+        service="conversation",
+        fallback_model="",
+    )
+
+    assert tracker.snapshot.prompt_tokens == before_prompt + 40
+    assert tracker.snapshot.completion_tokens >= 6
+    assert tracker.snapshot.cached_tokens == before_cached + 14
+    assert mock_openai_client.chat.completions.create.stream_returns[0].closed
 
 
 async def test_streaming_tool_loop_and_length_finish(
@@ -367,3 +453,181 @@ async def test_streaming_disabled_without_supports_streaming(
         and c.content == "Non-stream reply."
         for c in chat_log.content
     )
+
+
+async def _mid_stream_error_agen(fail_after: int = 2):
+    """Yield a few content chunks then raise an APIError mid-stream."""
+    yield _chunk(content="Partial ")
+    if fail_after > 1:
+        yield _chunk(content="text before boom.")
+    raise openai.APIError(
+        message="mid-stream failure",
+        request=MagicMock(),
+        body=None,
+    )
+
+
+async def test_mid_stream_error_closes_and_raises(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Error after chunks: stream is closed and surfaces as HomeAssistantError."""
+    entity = _conversation_entity(hass, mock_config_entry)
+    failing = ClosableStream(_mid_stream_error_agen())
+    mock_openai_client.chat.completions.create = _streaming_create_mock([failing])
+
+    chat_log = ChatLog(hass=hass, conversation_id="conv-midstream-err")
+    chat_log.async_add_user_content(conversation.UserContent(content="Hi"))
+
+    with pytest.raises(HomeAssistantError, match="Error talking to xAI"):
+        await entity._async_handle_chat_log(  # noqa: SLF001
+            chat_log,
+            model="grok-4.3-latest",
+            options={CONF_CHAT_MODEL: "grok-4.3-latest", CONF_FALLBACK_MODEL: ""},
+            messages=[
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": "Hi"},
+            ],
+            agent_id=entity.entity_id,
+            service="conversation",
+            fallback_model="",
+        )
+
+    assert failing.closed
+    assert failing.close_calls >= 1
+    # Partial assistant content must not remain (checkpoint rollback).
+    assert not any(
+        isinstance(c, conversation.AssistantContent) for c in chat_log.content
+    )
+
+
+async def test_mid_stream_error_falls_back_and_closes(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Mid-stream primary failure rolls back partial content and uses fallback."""
+    entity = _conversation_entity(hass, mock_config_entry)
+    failing = ClosableStream(_mid_stream_error_agen())
+    mock_openai_client.chat.completions.create = _streaming_create_mock(
+        [failing, _completion_response("Fallback after stream error.")]
+    )
+
+    chat_log = ChatLog(hass=hass, conversation_id="conv-midstream-fb")
+    chat_log.async_add_user_content(conversation.UserContent(content="Hi"))
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log,
+        model="grok-4.3-latest",
+        options={
+            CONF_CHAT_MODEL: "grok-4.3-latest",
+            CONF_FALLBACK_MODEL: "grok-4.6",
+        },
+        messages=[
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Hi"},
+        ],
+        agent_id=entity.entity_id,
+        service="conversation",
+        fallback_model="grok-4.6",
+    )
+
+    assert failing.closed
+    assert any(
+        isinstance(c, conversation.AssistantContent)
+        and c.content == "Fallback after stream error."
+        for c in chat_log.content
+    )
+    # No leftover partial from the failed primary stream.
+    assert not any(
+        isinstance(c, conversation.AssistantContent)
+        and c.content
+        and "Partial" in (c.content or "")
+        for c in chat_log.content
+    )
+    streams = mock_openai_client.chat.completions.create.stream_returns
+    assert len(streams) == 2
+    assert all(s.closed for s in streams)
+    models = [
+        c.kwargs["model"]
+        for c in mock_openai_client.chat.completions.create.await_args_list
+    ]
+    assert models == ["grok-4.3-latest", "grok-4.6"]
+
+
+async def test_streaming_interleaved_parallel_tool_calls_execute(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Interleaved dual tool-call fragments both execute; stream is closed."""
+    tool = _RecordingTool()
+    entity = _conversation_entity(hass, mock_config_entry)
+
+    async def _interleaved_agen():
+        yield _chunk(
+            tool_calls=[
+                _tool_call_delta(
+                    0,
+                    call_id="call_a",
+                    name="test_light",
+                    arguments='{"action":',
+                )
+            ]
+        )
+        yield _chunk(
+            tool_calls=[
+                _tool_call_delta(
+                    1,
+                    call_id="call_b",
+                    name="test_light",
+                    arguments='{"action":',
+                )
+            ]
+        )
+        yield _chunk(tool_calls=[_tool_call_delta(1, arguments='"off"}')])
+        yield _chunk(tool_calls=[_tool_call_delta(0, arguments='"on"}')])
+        yield _chunk(finish_reason="tool_calls")
+        usage = MagicMock()
+        usage.prompt_tokens = 9
+        usage.completion_tokens = 4
+        usage.prompt_tokens_details = MagicMock(cached_tokens=2)
+        yield _chunk(usage=usage)
+
+    interleaved = ClosableStream(_interleaved_agen())
+    mock_openai_client.chat.completions.create = _streaming_create_mock(
+        [interleaved, _completion_response("Both tools done.")]
+    )
+
+    chat_log = ChatLog(hass=hass, conversation_id="conv-interleaved-tools")
+    chat_log.llm_api = _mock_llm_api(hass, tool)
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="Toggle two lights")
+    )
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log,
+        model="grok-4.3-latest",
+        options={CONF_CHAT_MODEL: "grok-4.3-latest", CONF_FALLBACK_MODEL: ""},
+        messages=[
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Toggle two lights"},
+        ],
+        agent_id=entity.entity_id,
+        service="conversation",
+        fallback_model="",
+    )
+
+    assert tool.calls == [{"action": "on"}, {"action": "off"}]
+    assert interleaved.closed
+    # Follow-up request keeps original argument strings from the stream.
+    second_kwargs = mock_openai_client.chat.completions.create.await_args_list[1].kwargs
+    assistant_msgs = [
+        m for m in second_kwargs["messages"] if m.get("role") == "assistant"
+    ]
+    assert assistant_msgs
+    assert [tc["function"]["arguments"] for tc in assistant_msgs[0]["tool_calls"]] == [
+        '{"action":"on"}',
+        '{"action":"off"}',
+    ]
+    streams = mock_openai_client.chat.completions.create.stream_returns
+    assert all(s.closed for s in streams)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator, AsyncIterable, Callable
 from dataclasses import dataclass, field
+import inspect
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -87,6 +88,22 @@ def _delta_attr(obj: Any, *names: str) -> Any:
         if val is not None:
             return val
     return None
+
+
+async def _async_close_stream(stream: Any) -> None:
+    """Close a Chat Completions stream if the object exposes ``close()``.
+
+    The OpenAI SDK's ``AsyncStream`` only auto-closes when the body is read
+    to completion; mid-stream errors and early cancel leave the HTTP
+    connection open until GC unless we close explicitly. Mock/async-gen
+    streams without ``close`` are a no-op.
+    """
+    close = getattr(stream, "close", None)
+    if close is None or not callable(close):
+        return
+    result = close()
+    if inspect.isawaitable(result):
+        await result
 
 
 async def transform_chat_completion_stream(
@@ -975,15 +992,20 @@ class GrokBaseLLMEntity(Entity):
 
         state = ChatCompletionStreamState()
         contents: list[Any] = []
-        async for content in chat_log.async_add_delta_content_stream(
-            agent_id,
-            transform_chat_completion_stream(
-                stream,
-                parse_tool_calls=self._openai_tool_calls_to_ha,
-                state=state,
-            ),
-        ):
-            contents.append(content)
+        try:
+            async for content in chat_log.async_add_delta_content_stream(
+                agent_id,
+                transform_chat_completion_stream(
+                    stream,
+                    parse_tool_calls=self._openai_tool_calls_to_ha,
+                    state=state,
+                ),
+            ):
+                contents.append(content)
+        finally:
+            # OpenAI AsyncStream only auto-closes when the body is read to
+            # completion; mid-stream errors / early cancel must close explicitly.
+            await _async_close_stream(stream)
 
         if working_messages is not None:
             for content in contents:
