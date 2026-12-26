@@ -83,6 +83,12 @@ from .const import (
     remap_retired_chat_model,
 )
 from .exceptions import TokenLengthExceededError
+from .response_memory import (
+    ResponseMemoryStore,
+    is_previous_response_rejected,
+    latest_user_responses_input,
+    responses_memory_fingerprint,
+)
 from .usage import UsageTracker
 
 # Max number of back and forth with the LLM to generate a response
@@ -742,6 +748,13 @@ class GrokBaseLLMEntity(Entity):
             return None
         return data.get("usage")
 
+    def _response_memory_store(self) -> ResponseMemoryStore | None:
+        data = self.hass.data.get(DOMAIN, {}).get(self.entry.entry_id)
+        if not data:
+            return None
+        store = data.get("response_memory")
+        return store if isinstance(store, ResponseMemoryStore) else None
+
     async def _record_usage(
         self,
         model: str,
@@ -1034,13 +1047,15 @@ class GrokBaseLLMEntity(Entity):
         show_citations: bool = False,
         search_filters: dict[str, Any] | None = None,
         code_interpreter: bool = False,
+        response_memory: bool = False,
     ) -> None:
         """Run chat completions + tool loop. Does not depend on ConversationInput.
 
         When ``inline_live_search`` is a non-off Live Search mode and/or
-        ``code_interpreter`` is enabled, runs a Responses API loop with
-        server tools (``web_search`` / ``x_search`` / ``code_interpreter``)
-        alongside HA function tools. Otherwise uses Chat Completions.
+        ``code_interpreter`` / ``response_memory`` is enabled, runs a Responses
+        API loop with server tools (``web_search`` / ``x_search`` /
+        ``code_interpreter``) alongside HA function tools. Otherwise uses Chat
+        Completions.
         """
         opts = options if options is not None else self._llm_options()
         active_model = remap_retired_chat_model(
@@ -1102,10 +1117,17 @@ class GrokBaseLLMEntity(Entity):
                 not in ("", LIVE_SEARCH_OFF)
             )
             use_code_interpreter = bool(code_interpreter)
+            use_response_memory = bool(response_memory)
             # Documents require Responses (input_file + file_id). Images alone
             # stay on Chat Completions. Structured output without documents
-            # also stays on Chat Completions. code_interpreter is Responses-only.
-            use_responses = use_inline or has_documents or use_code_interpreter
+            # also stays on Chat Completions. code_interpreter and
+            # response_memory are Responses-only.
+            use_responses = (
+                use_inline
+                or has_documents
+                or use_code_interpreter
+                or use_response_memory
+            )
             if use_responses and response_format is not None and not has_documents:
                 use_responses = False
 
@@ -1154,6 +1176,7 @@ class GrokBaseLLMEntity(Entity):
                             text=responses_text if has_documents else None,
                             skip_json_strip=structure is not None,
                             code_interpreter=use_code_interpreter,
+                            response_memory=use_response_memory,
                         )
                     else:
                         await self._async_tool_loop(
@@ -1258,6 +1281,7 @@ class GrokBaseLLMEntity(Entity):
         text: dict[str, Any] | None = None,
         skip_json_strip: bool = False,
         code_interpreter: bool = False,
+        response_memory: bool = False,
     ) -> None:
         """Responses loop with server tools + HA function tools.
 
@@ -1268,6 +1292,10 @@ class GrokBaseLLMEntity(Entity):
 
         Also used for document attachments (``input_file`` + ``file_id``) when
         Live Search is off — xAI file chat is Responses-only.
+
+        When ``response_memory`` is on, successful responses are stored with
+        ``store=true`` and the id is remembered per HA ``conversation_id`` so
+        follow-up turns send ``previous_response_id`` plus only the new input.
 
         Final assistant text is delivered via the Assist delta stream so the
         UI is not blank while waiting for a bulk content write. If the
@@ -1328,11 +1356,32 @@ class GrokBaseLLMEntity(Entity):
                     )
         tools = [*server_tools, *ha_tools] or None
 
-        input_items, instructions = chat_messages_to_responses_input(request_messages)
+        full_input_items, full_instructions = chat_messages_to_responses_input(
+            request_messages
+        )
+        input_items: list[dict[str, Any]] = list(full_input_items)
+        instructions = full_instructions
         # Base history for id-less replay; grows with server-side output items.
         replay_base: list[dict[str, Any]] = list(input_items)
         previous_response_id: str | None = None
         last_text: str | None = None
+        use_memory = bool(response_memory)
+        memory_store = self._response_memory_store() if use_memory else None
+        memory_fp = (
+            responses_memory_fingerprint(full_instructions, tools)
+            if use_memory
+            else ""
+        )
+        chained_from_memory = False
+        memory_retried = False
+        if use_memory and memory_store and chat_log.conversation_id:
+            stored_id = memory_store.get(chat_log.conversation_id, memory_fp)
+            if stored_id:
+                previous_response_id = stored_id
+                input_items = latest_user_responses_input(full_input_items)
+                instructions = None
+                replay_base = list(input_items)
+                chained_from_memory = True
 
         for _iteration in range(max_iterations):
             try:
@@ -1363,9 +1412,43 @@ class GrokBaseLLMEntity(Entity):
                     previous_response_id=previous_response_id,
                     text=use_text,
                     include=include,
+                    store=True if use_memory else None,
                 )
-            except openai.OpenAIError:
+            except openai.OpenAIError as err:
+                # Cross-turn memory: rejected/expired id → one full-history retry.
+                if (
+                    use_memory
+                    and chained_from_memory
+                    and previous_response_id
+                    and not memory_retried
+                    and is_previous_response_rejected(err)
+                ):
+                    LOGGER.warning(
+                        "previous_response_id rejected (%s); "
+                        "retrying once with full history",
+                        err,
+                    )
+                    memory_retried = True
+                    chained_from_memory = False
+                    if memory_store and chat_log.conversation_id:
+                        memory_store.clear(chat_log.conversation_id)
+                    previous_response_id = None
+                    input_items = list(full_input_items)
+                    instructions = full_instructions
+                    replay_base = list(full_input_items)
+                    continue
                 raise
+
+            # After the first successful create, further iterations are
+            # intra-turn (tool outputs); do not treat them as cross-turn memory.
+            chained_from_memory = False
+
+            if use_memory and memory_store and chat_log.conversation_id:
+                new_id = getattr(response, "id", None)
+                if new_id:
+                    memory_store.put(
+                        chat_log.conversation_id, str(new_id), memory_fp
+                    )
 
             p_tok, c_tok, cached_tok = extract_usage(response)
             # Code-interpreter tool fees are opt-in only. Do not adjust cost
