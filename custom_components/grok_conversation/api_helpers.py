@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
+from datetime import date
 from typing import Any
+from urllib.parse import urlparse
 
 import openai
 
@@ -27,8 +29,15 @@ from .const import (
     SEARCH_X_HANDLE_FILTER_MAX,
 )
 
-_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _LIST_SPLIT_RE = re.compile(r"[\s,;\n]+")
+# Bare domain: labels of alnum/hyphen, at least one dot (e.g. docs.x.ai).
+_DOMAIN_RE = re.compile(
+    r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$",
+    re.IGNORECASE,
+)
+# X handle without @: letters, digits, underscore (max 15 per X rules; allow a
+# little headroom for future changes, still reject URLs/paths).
+_X_HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,30}$")
 
 # Substrings that mark non-chat models returned by GET /v1/models
 _NON_CHAT_MODEL_MARKERS: tuple[str, ...] = (
@@ -134,13 +143,53 @@ async def async_list_chat_models(client: openai.AsyncClient) -> list[str]:
     return filter_chat_model_ids(list(_FALLBACK_CHAT_MODELS))
 
 
+def normalize_search_domain(value: str) -> str | None:
+    """Return a bare hostname suitable for web_search filters, or None.
+
+    Strips scheme, credentials, port, path/query/fragment, and a leading
+    ``www.``. Rejects wildcards and non-domain strings.
+    """
+    text = (value or "").strip()
+    if not text or "*" in text:
+        return None
+    # urlparse needs a scheme for netloc; bare hosts go through path otherwise.
+    candidate = text if "://" in text else f"//{text}"
+    parsed = urlparse(candidate)
+    host = (parsed.hostname or "").strip(".").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if not host or not _DOMAIN_RE.match(host):
+        LOGGER.warning("Ignoring invalid search domain %r", value)
+        return None
+    return host
+
+
+def normalize_x_handle(value: str) -> str | None:
+    """Return an X handle without @, or None when invalid."""
+    text = (value or "").strip().lstrip("@")
+    # Users sometimes paste profile URLs — take the last path segment.
+    if "://" in text or "/" in text:
+        path = urlparse(text if "://" in text else f"https://x.com/{text}").path
+        text = path.rstrip("/").rsplit("/", 1)[-1]
+        text = text.lstrip("@")
+    if not text or not _X_HANDLE_RE.match(text):
+        LOGGER.warning("Ignoring invalid X handle %r", value)
+        return None
+    return text
+
+
 def parse_csv_list(
     value: str | list[str] | None,
     *,
     max_items: int,
     strip_at: bool = False,
+    kind: str | None = None,
 ) -> list[str]:
-    """Parse a comma/newline-separated option into a capped string list."""
+    """Parse a comma/newline-separated option into a capped string list.
+
+    ``kind`` of ``domain`` / ``x_handle`` applies format sanitization and drops
+    invalid entries. Other kinds keep the previous strip/@ behavior.
+    """
     if value is None:
         return []
     if isinstance(value, list):
@@ -155,7 +204,12 @@ def parse_csv_list(
     for item in raw_items:
         if not item:
             continue
-        cleaned = item.lstrip("@") if strip_at else item
+        if kind == "domain":
+            cleaned = normalize_search_domain(item)
+        elif kind == "x_handle":
+            cleaned = normalize_x_handle(item)
+        else:
+            cleaned = item.lstrip("@") if strip_at else item
         if not cleaned or cleaned in seen:
             continue
         seen.add(cleaned)
@@ -166,44 +220,57 @@ def parse_csv_list(
 
 
 def normalize_search_date(value: str | None) -> str | None:
-    """Return YYYY-MM-DD or None when unset / invalid."""
+    """Return a real calendar YYYY-MM-DD, or None when unset / invalid."""
     if value is None:
         return None
     text = str(value).strip()
     if not text:
         return None
-    if not _DATE_RE.match(text):
+    try:
+        return date.fromisoformat(text).isoformat()
+    except ValueError:
         LOGGER.warning(
-            "Ignoring invalid search date %r (expected YYYY-MM-DD)", text
+            "Ignoring invalid search date %r (expected real YYYY-MM-DD)", text
         )
         return None
-    return text
 
 
 def search_filters_from_options(options: dict[str, Any] | None) -> dict[str, Any]:
     """Extract optional Live Search filter kwargs from entry options."""
     opts = options or {}
+    from_date = normalize_search_date(opts.get(CONF_SEARCH_FROM_DATE))
+    to_date = normalize_search_date(opts.get(CONF_SEARCH_TO_DATE))
+    if from_date and to_date and from_date > to_date:
+        LOGGER.warning(
+            "Ignoring X search date range %s → %s (from_date after to_date)",
+            from_date,
+            to_date,
+        )
+        from_date = None
+        to_date = None
     return {
         "allowed_domains": parse_csv_list(
             opts.get(CONF_SEARCH_ALLOWED_DOMAINS),
             max_items=SEARCH_DOMAIN_FILTER_MAX,
+            kind="domain",
         ),
         "excluded_domains": parse_csv_list(
             opts.get(CONF_SEARCH_EXCLUDED_DOMAINS),
             max_items=SEARCH_DOMAIN_FILTER_MAX,
+            kind="domain",
         ),
         "allowed_x_handles": parse_csv_list(
             opts.get(CONF_SEARCH_ALLOWED_X_HANDLES),
             max_items=SEARCH_X_HANDLE_FILTER_MAX,
-            strip_at=True,
+            kind="x_handle",
         ),
         "excluded_x_handles": parse_csv_list(
             opts.get(CONF_SEARCH_EXCLUDED_X_HANDLES),
             max_items=SEARCH_X_HANDLE_FILTER_MAX,
-            strip_at=True,
+            kind="x_handle",
         ),
-        "from_date": normalize_search_date(opts.get(CONF_SEARCH_FROM_DATE)),
-        "to_date": normalize_search_date(opts.get(CONF_SEARCH_TO_DATE)),
+        "from_date": from_date,
+        "to_date": to_date,
     }
 
 

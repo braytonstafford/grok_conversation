@@ -41,6 +41,21 @@ _LOGGER = logging.getLogger(__name__)
 PARALLEL_UPDATES = 4
 
 
+def parse_vad_threshold(value: object) -> float:
+    """Return a VAD threshold in (0, 1], or 0.0 when unset / invalid.
+
+    Non-numeric and out-of-range values fall back to 0 (xAI default = VAD off)
+    so a bad stored option cannot break STT.
+    """
+    try:
+        threshold = float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if threshold < 0 or threshold > 1:
+        return 0.0
+    return threshold
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     config_entry: ConfigEntry,
@@ -139,8 +154,8 @@ class XAIGrokSTTEntity(SpeechToTextEntity):
             "filler_words": bool(
                 opts.get(CONF_STT_FILLER_WORDS, RECOMMENDED_STT_FILLER_WORDS)
             ),
-            "vad_threshold": float(
-                opts.get(CONF_STT_VAD_THRESHOLD, RECOMMENDED_STT_VAD_THRESHOLD) or 0
+            "vad_threshold": parse_vad_threshold(
+                opts.get(CONF_STT_VAD_THRESHOLD, RECOMMENDED_STT_VAD_THRESHOLD)
             ),
         }
 

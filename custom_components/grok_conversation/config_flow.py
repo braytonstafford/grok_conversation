@@ -99,7 +99,11 @@ from .const import (
     UNSUPPORTED_MODELS,
     effective_model_choice,
 )
-from .api_helpers import async_list_chat_models, is_chat_model_id
+from .api_helpers import (
+    async_list_chat_models,
+    is_chat_model_id,
+    normalize_search_date,
+)
 from .voice_const import (
     CONF_ENABLE_STT,
     CONF_ENABLE_TTS,
@@ -435,6 +439,27 @@ class OpenAIOptionsFlow(OptionsFlow):
                     or not is_chat_model_id(str(vision_val))
                 ):
                     errors[CONF_VISION_MODEL] = "model_not_supported"
+
+                # X search date range: real calendar days; from must not be after to
+                raw_from = str(
+                    user_input.get(CONF_SEARCH_FROM_DATE, "") or ""
+                ).strip()
+                raw_to = str(user_input.get(CONF_SEARCH_TO_DATE, "") or "").strip()
+                norm_from = normalize_search_date(raw_from) if raw_from else None
+                norm_to = normalize_search_date(raw_to) if raw_to else None
+                if raw_from and norm_from is None:
+                    errors[CONF_SEARCH_FROM_DATE] = "search_date_invalid"
+                if raw_to and norm_to is None:
+                    errors[CONF_SEARCH_TO_DATE] = "search_date_invalid"
+                if (
+                    norm_from
+                    and norm_to
+                    and CONF_SEARCH_FROM_DATE not in errors
+                    and CONF_SEARCH_TO_DATE not in errors
+                    and norm_from > norm_to
+                ):
+                    errors[CONF_SEARCH_FROM_DATE] = "search_date_range_invalid"
+                    errors[CONF_SEARCH_TO_DATE] = "search_date_range_invalid"
 
                 if not errors:
                     return self.async_create_entry(title="", data=user_input)

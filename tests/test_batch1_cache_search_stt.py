@@ -9,6 +9,10 @@ from aiohttp import FormData
 from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.grok_conversation import require_edit_capable_model
+from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
 from custom_components.grok_conversation.api_helpers import (
     apply_prompt_cache_key,
     async_chat_completion,
@@ -17,22 +21,32 @@ from custom_components.grok_conversation.api_helpers import (
     extract_cached_tokens,
     extract_usage,
     normalize_search_date,
+    normalize_search_domain,
+    normalize_x_handle,
     parse_csv_list,
     search_filters_from_options,
 )
+from custom_components.grok_conversation.config_flow import RECOMMENDED_OPTIONS
 from custom_components.grok_conversation.const import (
+    CONF_CHAT_MODEL,
+    CONF_LIVE_SEARCH,
+    CONF_RECOMMENDED,
     CONF_SEARCH_ALLOWED_DOMAINS,
     CONF_SEARCH_ALLOWED_X_HANDLES,
     CONF_SEARCH_EXCLUDED_DOMAINS,
     CONF_SEARCH_EXCLUDED_X_HANDLES,
     CONF_SEARCH_FROM_DATE,
     CONF_SEARCH_TO_DATE,
+    DOMAIN,
+    RECOMMENDED_CHAT_MODEL,
 )
+from custom_components.grok_conversation.stt import parse_vad_threshold
 from custom_components.grok_conversation.usage import UsageSnapshot, UsageTracker
 from custom_components.grok_conversation.voice_api import (
     _normalize_stt_keyterms,
     async_stt,
 )
+from custom_components.grok_conversation.voice_const import CONF_STT_VAD_THRESHOLD
 
 
 # ---------------------------------------------------------------------------
@@ -184,16 +198,48 @@ async def test_usage_tracker_records_cached_tokens(hass) -> None:
 
 
 def test_parse_csv_list_and_dates() -> None:
-    """CSV parsing caps items, strips @, and validates YYYY-MM-DD."""
+    """CSV parsing caps items; dates require a real calendar day."""
     assert parse_csv_list("a.com, b.com\nc.com", max_items=2) == ["a.com", "b.com"]
-    assert parse_csv_list("@SpaceX, @tesla", max_items=20, strip_at=True) == [
-        "SpaceX",
-        "tesla",
-    ]
     assert parse_csv_list(["x", "", "x", "y"], max_items=5) == ["x", "y"]
     assert normalize_search_date("2026-09-28") == "2026-09-28"
     assert normalize_search_date("") is None
     assert normalize_search_date("09/28/2026") is None
+    assert normalize_search_date("2026-02-30") is None
+    assert normalize_search_date("2026-13-45") is None
+
+
+def test_normalize_domains_and_handles() -> None:
+    """Domains strip scheme/www/path/port; handles strip @; junk is dropped."""
+    assert normalize_search_domain("https://www.Example.com/path?q=1") == "example.com"
+    assert normalize_search_domain("docs.x.ai:443") == "docs.x.ai"
+    assert normalize_search_domain("*.foo.com") is None
+    assert normalize_search_domain("not a domain") is None
+    assert normalize_search_domain("localhost") is None
+    assert normalize_x_handle("@SpaceX") == "SpaceX"
+    assert normalize_x_handle("https://x.com/elonmusk") == "elonmusk"
+    assert normalize_x_handle("bad handle!") is None
+    assert parse_csv_list(
+        "https://www.a.com/x, *.bad.com, b.com",
+        max_items=5,
+        kind="domain",
+    ) == ["a.com", "b.com"]
+    assert parse_csv_list(
+        "@SpaceX, bad!, tesla",
+        max_items=20,
+        kind="x_handle",
+    ) == ["SpaceX", "tesla"]
+
+
+def test_search_filters_drop_reversed_date_range() -> None:
+    """from_date after to_date is ignored at request-build time."""
+    filters = search_filters_from_options(
+        {
+            CONF_SEARCH_FROM_DATE: "2026-10-01",
+            CONF_SEARCH_TO_DATE: "2026-09-01",
+        }
+    )
+    assert filters["from_date"] is None
+    assert filters["to_date"] is None
 
 
 def test_build_live_search_tools_web_filters() -> None:
@@ -262,6 +308,23 @@ def test_search_filters_from_options() -> None:
     assert filters["excluded_x_handles"] == []
     assert filters["from_date"] == "2026-01-01"
     assert filters["to_date"] is None
+
+
+def test_search_filters_from_empty_options() -> None:
+    """Legacy entries without new keys keep unrestricted search tools."""
+    filters = search_filters_from_options({})
+    assert filters == {
+        "allowed_domains": [],
+        "excluded_domains": [],
+        "allowed_x_handles": [],
+        "excluded_x_handles": [],
+        "from_date": None,
+        "to_date": None,
+    }
+    assert build_live_search_tools("full", **filters) == [
+        {"type": "web_search"},
+        {"type": "x_search"},
+    ]
 
 
 @pytest.mark.asyncio
@@ -388,3 +451,154 @@ async def test_async_stt_omits_defaults() -> None:
     assert "keyterm" not in field_names
     assert "filler_words" not in field_names
     assert "vad_threshold" not in field_names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_vad", ["not-a-number", -0.5, 1.5, "2"])
+async def test_async_stt_omits_bad_vad_threshold(bad_vad) -> None:
+    """Non-numeric / out-of-range vad_threshold is treated as unset."""
+    session = _stt_session_mock()
+    await async_stt(
+        session,
+        "key",
+        audio=b"\x00\x01" * 8,
+        language="en",
+        is_raw_pcm=False,
+        vad_threshold=bad_vad,
+    )
+    form: FormData = session.post.call_args.kwargs["data"]
+    assert "vad_threshold" not in _form_field_names(form)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, 0.0),
+        ("", 0.0),
+        (0, 0.0),
+        (0.4, 0.4),
+        ("0.25", 0.25),
+        ("not-a-number", 0.0),
+        (-0.5, 0.0),
+        (1.5, 0.0),
+        ("2", 0.0),
+    ],
+)
+def test_parse_vad_threshold(raw, expected: float) -> None:
+    """Entity VAD option: non-numeric / out-of-range → 0 (unset)."""
+    assert parse_vad_threshold(raw) == expected
+
+
+# ---------------------------------------------------------------------------
+# Options flow: legacy entries + date validation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_options_flow_legacy_entry_without_new_keys(
+    hass: HomeAssistant,
+    mock_openai_client: MagicMock,
+) -> None:
+    """An entry saved before batch-1 options still loads and saves cleanly."""
+    # Pre-1.12 options: only keys that existed before search/STT extras
+    legacy = {
+        CONF_RECOMMENDED: True,
+        CONF_CHAT_MODEL: RECOMMENDED_CHAT_MODEL,
+        CONF_LIVE_SEARCH: "off",
+    }
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="xAI Grok",
+        data={"api_key": "test-key"},
+        options=legacy,
+        version=1,
+        minor_version=3,
+    )
+    entry.add_to_hass(hass)
+
+    with (
+        patch(
+            "custom_components.grok_conversation.openai.AsyncOpenAI",
+            return_value=mock_openai_client,
+        ),
+        patch(
+            "custom_components.grok_conversation.config_flow.async_list_chat_models",
+            return_value=[RECOMMENDED_CHAT_MODEL],
+        ),
+        patch(
+            "custom_components.grok_conversation.config_flow.get_async_client",
+            return_value=None,
+        ),
+    ):
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        assert result["type"] == FlowResultType.FORM
+        # Schema must include the new optional keys even when unset on the entry
+        schema_keys = {
+            getattr(k, "schema", k)
+            for k in result["data_schema"].schema
+        }
+        assert CONF_SEARCH_ALLOWED_DOMAINS in schema_keys
+        assert CONF_STT_VAD_THRESHOLD in schema_keys
+
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {**RECOMMENDED_OPTIONS, CONF_RECOMMENDED: True},
+        )
+        await hass.async_block_till_done()
+
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_CHAT_MODEL] == RECOMMENDED_CHAT_MODEL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user_dates", "error_key"),
+    [
+        ({CONF_SEARCH_FROM_DATE: "2026-02-30"}, CONF_SEARCH_FROM_DATE),
+        ({CONF_SEARCH_TO_DATE: "2026-13-45"}, CONF_SEARCH_TO_DATE),
+        (
+            {
+                CONF_SEARCH_FROM_DATE: "2026-10-01",
+                CONF_SEARCH_TO_DATE: "2026-09-01",
+            },
+            CONF_SEARCH_FROM_DATE,
+        ),
+    ],
+)
+async def test_options_flow_rejects_invalid_search_dates(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+    user_dates: dict,
+    error_key: str,
+) -> None:
+    """Invalid calendar dates and reversed ranges show form errors."""
+    with (
+        patch(
+            "custom_components.grok_conversation.openai.AsyncOpenAI",
+            return_value=mock_openai_client,
+        ),
+        patch(
+            "custom_components.grok_conversation.config_flow.async_list_chat_models",
+            return_value=[RECOMMENDED_CHAT_MODEL],
+        ),
+        patch(
+            "custom_components.grok_conversation.config_flow.get_async_client",
+            return_value=None,
+        ),
+    ):
+        result = await hass.config_entries.options.async_init(
+            mock_config_entry.entry_id
+        )
+        assert result["type"] == FlowResultType.FORM
+        payload = {
+            **dict(mock_config_entry.options),
+            CONF_RECOMMENDED: True,
+            **user_dates,
+        }
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], payload
+        )
+
+    assert result["type"] == FlowResultType.FORM
+    assert error_key in result["errors"]

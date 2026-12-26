@@ -276,11 +276,9 @@ async def async_stt(
             threshold = float(vad_threshold)
         except (TypeError, ValueError):
             threshold = 0.0
-        if threshold > 0:
-            form.add_field(
-                "vad_threshold",
-                str(max(0.0, min(1.0, threshold))),
-            )
+        # Non-numeric / out of [0, 1] → omit (xAI default = disabled)
+        if 0 < threshold <= 1:
+            form.add_field("vad_threshold", str(threshold))
     form.add_field(
         "file",
         audio,

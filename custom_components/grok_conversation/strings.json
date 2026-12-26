@@ -120,7 +120,9 @@
     "error": {
       "model_not_supported": "This model is not supported, please select a different model",
       "model_retired": "This model has been retired by xAI. Choose a current model such as grok-4.3.",
-      "llm_api_not_found": "Could not match that LLM HASS API. Pick “Assist” / Home Assistant from the list (not a free-text value), or leave No control for chat-only."
+      "llm_api_not_found": "Could not match that LLM HASS API. Pick “Assist” / Home Assistant from the list (not a free-text value), or leave No control for chat-only.",
+      "search_date_invalid": "Enter a real calendar date as YYYY-MM-DD (for example 2026-09-28).",
+      "search_date_range_invalid": "From date must not be later than to date."
     }
   },
   "services": {
