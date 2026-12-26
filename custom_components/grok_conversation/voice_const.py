@@ -32,8 +32,14 @@ STT_KEYTERM_MAX_CHARS = 50
 
 XAI_API_BASE = "https://api.x.ai/v1"
 XAI_TTS_URL = f"{XAI_API_BASE}/tts"
+# Bidirectional streaming TTS (docs.grok.com Voice / Text to Speech):
+# wss://api.grok.com/v1/tts — same /v1/tts path on the api.x.ai host used for POST.
+XAI_TTS_WS_URL = "wss://api.x.ai/v1/tts"
 XAI_STT_URL = f"{XAI_API_BASE}/stt"
 XAI_VOICES_URL = f"{XAI_API_BASE}/tts/voices"
+# Per-message caps from xAI Voice docs (unary vs WebSocket text.delta).
+XAI_TTS_MAX_CHARS = 15000
+XAI_TTS_WS_DELTA_MAX_CHARS = 60000
 
 # Built-in voices from xAI docs (voice_id → display label)
 XAI_VOICES: dict[str, str] = {

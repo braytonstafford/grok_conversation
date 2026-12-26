@@ -1,17 +1,24 @@
-"""Async helpers for xAI TTS and STT HTTP APIs."""
+"""Async helpers for xAI TTS and STT HTTP / WebSocket APIs."""
 
 from __future__ import annotations
 
+import base64
+import json
 import logging
 import re
 import struct
+from collections.abc import AsyncIterator
 from typing import Any
+from urllib.parse import urlencode
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, FormData
+from aiohttp import ClientError, ClientSession, ClientTimeout, FormData, WSMsgType
 
 from .voice_const import (
     XAI_STT_URL,
+    XAI_TTS_MAX_CHARS,
     XAI_TTS_URL,
+    XAI_TTS_WS_DELTA_MAX_CHARS,
+    XAI_TTS_WS_URL,
     XAI_VOICES,
     XAI_VOICES_URL,
     normalize_stt_language,
@@ -22,6 +29,7 @@ _LOGGER = logging.getLogger(__name__)
 
 _TIMEOUT_SHORT = ClientTimeout(total=20)
 _TIMEOUT_TTS = ClientTimeout(total=60)
+_TIMEOUT_TTS_WS = ClientTimeout(total=120)
 _TIMEOUT_STT = ClientTimeout(total=120)
 
 
@@ -141,6 +149,11 @@ async def async_list_voices(
     return voices or dict(XAI_VOICES)
 
 
+def _clamp_tts_speed(speed: float) -> float:
+    """Clamp speech speed to the documented 0.7–1.5 range."""
+    return max(0.7, min(1.5, float(speed)))
+
+
 async def async_tts(
     session: ClientSession,
     api_key: str,
@@ -150,13 +163,12 @@ async def async_tts(
     language: str = "en",
     speed: float = 1.0,
 ) -> bytes:
-    """Synthesize speech; returns raw MP3 bytes."""
+    """Synthesize speech via unary POST /v1/tts; returns raw MP3 bytes."""
     if not text or not text.strip():
         raise XAIVoiceError("Empty TTS text")
-    # xAI max 15_000 chars per request
     message = text.strip()
-    if len(message) > 15000:
-        message = message[:15000]
+    if len(message) > XAI_TTS_MAX_CHARS:
+        message = message[:XAI_TTS_MAX_CHARS]
 
     lang = normalize_tts_language(language)
     payload: dict[str, Any] = {
@@ -170,7 +182,7 @@ async def async_tts(
         },
     }
     if speed and abs(speed - 1.0) > 0.01:
-        payload["speed"] = max(0.7, min(1.5, float(speed)))
+        payload["speed"] = _clamp_tts_speed(speed)
 
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -189,10 +201,6 @@ async def async_tts(
                 )
             content_type = (resp.headers.get("Content-Type") or "").lower()
             if "application/json" in content_type:
-                # Timestamped envelope
-                import base64
-                import json
-
                 data = json.loads(body)
                 audio_b64 = data.get("audio")
                 if not audio_b64:
@@ -201,6 +209,111 @@ async def async_tts(
             return body
     except ClientError as err:
         raise XAIVoiceError(f"xAI TTS network error: {err}") from err
+
+
+async def async_tts_stream(
+    session: ClientSession,
+    api_key: str,
+    *,
+    text_parts: AsyncIterator[str],
+    voice_id: str = "eve",
+    language: str = "en",
+    speed: float = 1.0,
+    optimize_streaming_latency: int = 1,
+) -> AsyncIterator[bytes]:
+    """Stream MP3 audio via the documented WebSocket TTS endpoint.
+
+    Protocol (docs.grok.com Text to Speech → Streaming TTS):
+    connect ``wss://…/v1/tts?...``, send ``text.delta`` / ``text.done``,
+    receive ``audio.delta`` (base64) then ``audio.done``.
+    """
+    lang = normalize_tts_language(language)
+    query: dict[str, str] = {
+        "language": lang,
+        "voice": voice_id or "eve",
+        "codec": "mp3",
+        "sample_rate": "24000",
+        "bit_rate": "128000",
+        "optimize_streaming_latency": str(
+            max(0, min(2, int(optimize_streaming_latency)))
+        ),
+    }
+    if speed and abs(float(speed) - 1.0) > 0.01:
+        query["speed"] = str(_clamp_tts_speed(speed))
+
+    url = f"{XAI_TTS_WS_URL}?{urlencode(query)}"
+    headers = {"Authorization": f"Bearer {api_key}"}
+    sent_any = False
+
+    try:
+        async with session.ws_connect(
+            url, headers=headers, heartbeat=30, timeout=_TIMEOUT_TTS_WS
+        ) as ws:
+            async for part in text_parts:
+                if not part:
+                    continue
+                # Split oversized deltas (documented per-message cap).
+                offset = 0
+                while offset < len(part):
+                    delta = part[offset : offset + XAI_TTS_WS_DELTA_MAX_CHARS]
+                    offset += XAI_TTS_WS_DELTA_MAX_CHARS
+                    await ws.send_json({"type": "text.delta", "delta": delta})
+                    sent_any = True
+            if not sent_any:
+                raise XAIVoiceError("Empty TTS text")
+            await ws.send_json({"type": "text.done"})
+
+            async for msg in ws:
+                if msg.type == WSMsgType.TEXT:
+                    try:
+                        event = json.loads(msg.data)
+                    except (TypeError, ValueError) as err:
+                        raise XAIVoiceError(
+                            f"xAI TTS stream returned invalid JSON: {err}"
+                        ) from err
+                    if not isinstance(event, dict):
+                        raise XAIVoiceError(
+                            "xAI TTS stream event was not an object"
+                        )
+                    event_type = event.get("type")
+                    if event_type == "audio.delta":
+                        delta = event.get("delta")
+                        if not isinstance(delta, str) or not delta:
+                            continue
+                        try:
+                            yield base64.b64decode(delta)
+                        except (TypeError, ValueError) as err:
+                            raise XAIVoiceError(
+                                f"xAI TTS stream audio decode failed: {err}"
+                            ) from err
+                    elif event_type == "audio.done":
+                        return
+                    elif event_type == "error":
+                        raise XAIVoiceError(
+                            f"xAI TTS stream error: "
+                            f"{event.get('message') or event}"
+                        )
+                    # Ignore session.updated / audio.clear / unknown events.
+                elif msg.type in (
+                    WSMsgType.CLOSED,
+                    WSMsgType.CLOSE,
+                    WSMsgType.CLOSING,
+                ):
+                    raise XAIVoiceError(
+                        "xAI TTS WebSocket closed before audio.done"
+                    )
+                elif msg.type == WSMsgType.ERROR:
+                    raise XAIVoiceError(
+                        f"xAI TTS WebSocket error: {ws.exception()}"
+                    )
+            raise XAIVoiceError("xAI TTS stream ended before audio.done")
+    except XAIVoiceError:
+        raise
+    except ClientError as err:
+        raise XAIVoiceError(f"xAI TTS WebSocket network error: {err}") from err
+    except Exception as err:
+        # Catch protocol / unexpected failures so the entity can fall back.
+        raise XAIVoiceError(f"xAI TTS WebSocket failed: {err}") from err
 
 
 def _normalize_stt_keyterms(keyterms: str | list[str] | None) -> list[str]:
