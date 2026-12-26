@@ -208,6 +208,11 @@ class XAIGrokTTSEntity(TextToSpeechEntity):
                     if chunk:
                         yielded_audio = True
                         yield chunk
+                if not yielded_audio:
+                    # audio.done with no deltas (or empty generator) → POST.
+                    raise XAIVoiceError(
+                        "xAI TTS stream completed with no audio"
+                    )
                 return
             except XAIVoiceError as err:
                 if yielded_audio:
