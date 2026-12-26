@@ -48,6 +48,7 @@ def mock_openai_client():
     client.files.create = AsyncMock(
         return_value=MagicMock(id="file_test_uploaded", bytes=12, filename="doc.pdf")
     )
+    client.files.delete = AsyncMock()
     return client
 
 

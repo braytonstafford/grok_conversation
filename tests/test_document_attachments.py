@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import openai
 import pytest
 from homeassistant.components import conversation
 from homeassistant.components.conversation.chat_log import ChatLog
-from homeassistant.core import HomeAssistant
+from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -20,8 +22,14 @@ from custom_components.grok_conversation.api_helpers import (
 from custom_components.grok_conversation.const import (
     CONF_CHAT_MODEL,
     CONF_FALLBACK_MODEL,
+    CONF_INTERACTION_MODE,
+    CONF_LIVE_SEARCH,
+    CONF_LIVE_SEARCH_STRATEGY,
     DOCUMENT_MAX_FILES,
     DOCUMENT_MAX_TOTAL_BYTES,
+    LIVE_SEARCH_STRATEGY_INLINE,
+    LIVE_SEARCH_STRATEGY_PRESEARCH,
+    MODE_CHAT_ONLY,
 )
 from custom_components.grok_conversation.entity import PreparedAttachments
 
@@ -228,9 +236,310 @@ async def test_document_aggregate_size_raises(
         att.path = path
         attachments.append(att)
 
+    mock_openai_client.files.delete = AsyncMock()
     with pytest.raises(HomeAssistantError, match="100 MB"):
         await entity._async_prepare_attachments(  # noqa: SLF001
             attachments, mock_openai_client
         )
-    # First two may upload before the third trips the aggregate cap.
-    assert mock_openai_client.files.create.await_count < 3
+    # First two may upload before the third trips the aggregate cap;
+    # prepare cleans them up on failure.
+    assert mock_openai_client.files.create.await_count == 2
+    assert mock_openai_client.files.delete.await_count == 2
+
+
+async def test_uploaded_files_deleted_after_success(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+    tmp_path: Path,
+) -> None:
+    """Successful document turns delete uploaded file ids afterward."""
+    entity = _conversation_entity(hass, mock_config_entry)
+    pdf_path = tmp_path / "ok.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4\nok")
+    mock_openai_client.files.create = AsyncMock(
+        return_value=MagicMock(id="file_ok_1")
+    )
+    mock_openai_client.files.delete = AsyncMock()
+    mock_openai_client.responses.create = AsyncMock(
+        return_value=_responses_like("Done.")
+    )
+
+    attachment = MagicMock()
+    attachment.mime_type = "application/pdf"
+    attachment.path = pdf_path
+    chat_log = ChatLog(hass=hass, conversation_id="conv-cleanup-ok")
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="Summarize", attachments=[attachment])
+    )
+
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log,
+        model="grok-4.3-latest",
+        options={CONF_CHAT_MODEL: "grok-4.3-latest", CONF_FALLBACK_MODEL: ""},
+        agent_id=entity.entity_id,
+        service="conversation",
+        fallback_model="",
+    )
+
+    mock_openai_client.files.delete.assert_awaited_with("file_ok_1")
+
+
+async def test_uploaded_files_deleted_after_model_error(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+    tmp_path: Path,
+) -> None:
+    """Failed Responses calls still delete uploaded file ids."""
+    entity = _conversation_entity(hass, mock_config_entry)
+    pdf_path = tmp_path / "err.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4\nerr")
+    mock_openai_client.files.create = AsyncMock(
+        return_value=MagicMock(id="file_err_1")
+    )
+    mock_openai_client.files.delete = AsyncMock()
+    mock_openai_client.responses.create = AsyncMock(
+        side_effect=openai.APIError(
+            message="boom",
+            request=MagicMock(),
+            body=None,
+        )
+    )
+
+    attachment = MagicMock()
+    attachment.mime_type = "application/pdf"
+    attachment.path = pdf_path
+    chat_log = ChatLog(hass=hass, conversation_id="conv-cleanup-err")
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="Summarize", attachments=[attachment])
+    )
+
+    with pytest.raises(HomeAssistantError, match="Error talking to xAI"):
+        await entity._async_handle_chat_log(  # noqa: SLF001
+            chat_log,
+            model="grok-4.3-latest",
+            options={CONF_CHAT_MODEL: "grok-4.3-latest", CONF_FALLBACK_MODEL: ""},
+            agent_id=entity.entity_id,
+            service="conversation",
+            fallback_model="",
+        )
+
+    mock_openai_client.files.delete.assert_awaited_with("file_err_1")
+
+
+async def test_file_delete_failure_is_swallowed(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+    tmp_path: Path,
+) -> None:
+    """A failed files.delete must not raise out of the turn."""
+    entity = _conversation_entity(hass, mock_config_entry)
+    pdf_path = tmp_path / "del.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4\ndel")
+    mock_openai_client.files.create = AsyncMock(
+        return_value=MagicMock(id="file_del_1")
+    )
+    mock_openai_client.files.delete = AsyncMock(side_effect=RuntimeError("nope"))
+    mock_openai_client.responses.create = AsyncMock(
+        return_value=_responses_like("Still ok.")
+    )
+
+    attachment = MagicMock()
+    attachment.mime_type = "application/pdf"
+    attachment.path = pdf_path
+    chat_log = ChatLog(hass=hass, conversation_id="conv-cleanup-soft")
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="Summarize", attachments=[attachment])
+    )
+
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log,
+        model="grok-4.3-latest",
+        options={CONF_CHAT_MODEL: "grok-4.3-latest", CONF_FALLBACK_MODEL: ""},
+        agent_id=entity.entity_id,
+        service="conversation",
+        fallback_model="",
+    )
+    mock_openai_client.files.delete.assert_awaited()
+
+
+async def test_presearch_with_attachments_skips_early_return(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+    tmp_path: Path,
+) -> None:
+    """Pre-search without HA tools must not drop attachments via early return."""
+    hass.config_entries.async_update_entry(
+        mock_config_entry,
+        options={
+            **dict(mock_config_entry.options),
+            CONF_LIVE_SEARCH: "web",
+            CONF_LIVE_SEARCH_STRATEGY: LIVE_SEARCH_STRATEGY_PRESEARCH,
+            CONF_INTERACTION_MODE: MODE_CHAT_ONLY,
+        },
+    )
+    with (
+        patch(
+            "custom_components.grok_conversation.openai.AsyncOpenAI",
+            return_value=mock_openai_client,
+        ),
+        patch(
+            "custom_components.grok_conversation.async_validate_voice_access",
+            return_value=(True, "ok"),
+        ),
+        patch(
+            "custom_components.grok_conversation.get_async_client",
+            return_value=None,
+        ),
+    ):
+        assert await hass.config_entries.async_reload(mock_config_entry.entry_id)
+        await hass.async_block_till_done()
+    mock_config_entry.runtime_data = mock_openai_client
+
+    pdf_path = tmp_path / "news.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4\nnews")
+    mock_openai_client.files.create = AsyncMock(
+        return_value=MagicMock(id="file_pre_1")
+    )
+    mock_openai_client.files.delete = AsyncMock()
+    # First Responses call = presearch brief; second = document turn.
+    mock_openai_client.responses.create = AsyncMock(
+        side_effect=[
+            _responses_like("Search brief about news."),
+            _responses_like("Answer from the PDF."),
+        ]
+    )
+    mock_openai_client.chat.completions.create = AsyncMock(
+        side_effect=AssertionError("document turn must use Responses")
+    )
+
+    entity = _conversation_entity(hass, mock_config_entry)
+    attachment = MagicMock()
+    attachment.mime_type = "application/pdf"
+    attachment.path = pdf_path
+    chat_log = ChatLog(hass=hass, conversation_id="conv-presearch-attach")
+    chat_log.async_add_user_content(
+        conversation.UserContent(
+            content="What is the latest news?", attachments=[attachment]
+        )
+    )
+    user_input = conversation.ConversationInput(
+        text="What is the latest news?",
+        context=Context(),
+        conversation_id="conv-presearch-attach",
+        device_id=None,
+        satellite_id=None,
+        language="en",
+        agent_id=entity.entity_id,
+    )
+    result = await entity._async_handle_message_inner(user_input, chat_log)  # noqa: SLF001
+    speech = result.response.speech.get("plain", {}).get("speech") or ""
+    assert "Answer from the PDF" in speech
+    assert mock_openai_client.responses.create.await_count == 2
+    mock_openai_client.files.create.assert_awaited()
+    mock_openai_client.files.delete.assert_awaited_with("file_pre_1")
+
+
+async def test_documents_with_inline_search(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+    tmp_path: Path,
+) -> None:
+    """In-loop search + document attachments share one Responses request."""
+    entity = _conversation_entity(hass, mock_config_entry)
+    pdf_path = tmp_path / "inline.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4\ninline")
+    mock_openai_client.files.create = AsyncMock(
+        return_value=MagicMock(id="file_inline_1")
+    )
+    mock_openai_client.files.delete = AsyncMock()
+    mock_openai_client.responses.create = AsyncMock(
+        return_value=_responses_like("Inline + PDF answer.")
+    )
+
+    attachment = MagicMock()
+    attachment.mime_type = "application/pdf"
+    attachment.path = pdf_path
+    chat_log = ChatLog(hass=hass, conversation_id="conv-inline-doc")
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="News in this PDF?", attachments=[attachment])
+    )
+
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log,
+        model="grok-4.3-latest",
+        options={CONF_CHAT_MODEL: "grok-4.3-latest", CONF_FALLBACK_MODEL: ""},
+        agent_id=entity.entity_id,
+        service="conversation",
+        fallback_model="",
+        inline_live_search="web",
+        show_citations=False,
+        search_filters={},
+    )
+
+    kwargs = mock_openai_client.responses.create.await_args.kwargs
+    tool_types = {t.get("type") for t in (kwargs.get("tools") or [])}
+    assert "web_search" in tool_types
+    flat: list = []
+    for item in kwargs["input"]:
+        if isinstance(item, dict) and isinstance(item.get("content"), list):
+            flat.extend(item["content"])
+    assert any(
+        p.get("type") == "input_file" and p.get("file_id") == "file_inline_1"
+        for p in flat
+    )
+    mock_openai_client.files.delete.assert_awaited_with("file_inline_1")
+
+
+async def test_documents_stream_final_text_via_delta(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+    tmp_path: Path,
+) -> None:
+    """Document answers are painted through the Assist delta stream."""
+    entity = _conversation_entity(hass, mock_config_entry)
+    assert getattr(entity, "supports_streaming", False) is True
+    answer = "Revenue from the attached report was $2M."
+    pdf_path = tmp_path / "stream.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4\nstream")
+    mock_openai_client.files.create = AsyncMock(
+        return_value=MagicMock(id="file_stream_1")
+    )
+    mock_openai_client.files.delete = AsyncMock()
+    mock_openai_client.responses.create = AsyncMock(
+        return_value=_responses_like(answer)
+    )
+
+    seen: list[dict[str, Any]] = []
+
+    def _listener(chat_log: ChatLog, delta: dict[str, Any]) -> None:
+        seen.append(dict(delta))
+
+    attachment = MagicMock()
+    attachment.mime_type = "application/pdf"
+    attachment.path = pdf_path
+    chat_log = ChatLog(hass=hass, conversation_id="conv-doc-stream")
+    chat_log.delta_listener = _listener
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="Revenue?", attachments=[attachment])
+    )
+
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log,
+        model="grok-4.3-latest",
+        options={CONF_CHAT_MODEL: "grok-4.3-latest", CONF_FALLBACK_MODEL: ""},
+        agent_id=entity.entity_id,
+        service="conversation",
+        fallback_model="",
+    )
+
+    content_bits = "".join(
+        d["content"] for d in seen if isinstance(d.get("content"), str)
+    )
+    assert content_bits == answer
+    mock_openai_client.files.delete.assert_awaited_with("file_stream_1")

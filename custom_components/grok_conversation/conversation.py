@@ -625,7 +625,22 @@ class OpenAIConversationEntity(
                     cached_tokens=cached_tok,
                 )
 
-                if text and not ha_tools_available:
+                # Attachments (images/documents) must reach _async_handle_chat_log;
+                # skipping that loop would silently drop them on the search-only
+                # shortcut.
+                last_user = next(
+                    (
+                        c
+                        for c in reversed(chat_log.content)
+                        if isinstance(c, conversation.UserContent)
+                    ),
+                    None,
+                )
+                has_attachments = bool(
+                    last_user is not None and last_user.attachments
+                )
+
+                if text and not ha_tools_available and not has_attachments:
                     # Search-only path (chat_only or no LLM HASS API)
                     async for _ in chat_log.async_add_assistant_content(
                         conversation.AssistantContent(
@@ -645,9 +660,10 @@ class OpenAIConversationEntity(
                         ),
                     )
 
-                if text and ha_tools_available:
-                    # Two-pass (#26): inject live findings into the tool loop so
-                    # Assist control and live search work together.
+                if text and (ha_tools_available or has_attachments):
+                    # Two-pass (#26): inject live findings into the tool /
+                    # attachment loop so Assist control, documents/images, and
+                    # live search work together.
                     brief = text.strip()
                     if len(brief) > 4000:
                         brief = brief[:4000] + "…"

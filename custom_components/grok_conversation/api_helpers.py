@@ -467,19 +467,22 @@ async def async_upload_file_for_chat(
     attachments must be uploaded before ``input_file`` can reference them.
     Files auto-expire after ``DOCUMENT_UPLOAD_EXPIRES_SECONDS``.
     """
-    if not path.exists():
-        raise HomeAssistantError(f"`{path}` does not exist")
-    size = path.stat().st_size
-    if size == 0:
-        raise HomeAssistantError(f"Document `{path.name}` is empty")
-    if size > max_bytes:
-        raise HomeAssistantError(
-            f"Document `{path.name}` is {size} bytes; limit is "
-            f"{max_bytes} bytes (50 MB)"
-        )
-
     name = filename or path.name
-    data = await asyncio.to_thread(path.read_bytes)
+
+    def _stat_and_read() -> tuple[int, bytes]:
+        if not path.exists():
+            raise HomeAssistantError(f"`{path}` does not exist")
+        size = path.stat().st_size
+        if size == 0:
+            raise HomeAssistantError(f"Document `{path.name}` is empty")
+        if size > max_bytes:
+            raise HomeAssistantError(
+                f"Document `{path.name}` is {size} bytes; limit is "
+                f"{max_bytes} bytes (50 MB)"
+            )
+        return size, path.read_bytes()
+
+    size, data = await asyncio.to_thread(_stat_and_read)
     create_kwargs: dict[str, Any] = {
         "file": (name, data),
         "purpose": "user_data",
@@ -511,6 +514,27 @@ async def async_upload_file_for_chat(
         )
     LOGGER.debug("Uploaded document %s as %s (%s bytes)", name, file_id, size)
     return str(file_id)
+
+
+async def async_delete_uploaded_files(
+    client: Any, file_ids: list[str] | None
+) -> None:
+    """Best-effort delete of Files API uploads; never raises.
+
+    Callers should still set ``expires_after`` on upload as a backstop.
+    """
+    if not file_ids:
+        return
+    delete = getattr(getattr(client, "files", None), "delete", None)
+    if delete is None:
+        LOGGER.debug("No client.files.delete; skipping cleanup of %s", file_ids)
+        return
+    for file_id in file_ids:
+        try:
+            await delete(file_id)
+            LOGGER.debug("Deleted uploaded xAI file %s", file_id)
+        except Exception as err:  # noqa: BLE001 — cleanup must not raise
+            LOGGER.debug("Failed to delete uploaded xAI file %s: %s", file_id, err)
 
 
 def extract_responses_function_calls(response: Any) -> list[dict[str, str]]:
