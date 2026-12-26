@@ -1444,9 +1444,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: OpenAIConfigEntry) -> bo
             voice_detail,
         )
 
+    from .response_memory import ResponseMemoryStore
+
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = {
         "client": client,
         "usage": tracker,
+        "response_memory": ResponseMemoryStore(),
         "voice_ok": voice_ok,
         "voice_detail": voice_detail,
     }

@@ -1223,6 +1223,7 @@ def _responses_create_args(
     previous_response_id: str | None = None,
     text: dict[str, Any] | None = None,
     include: list[str] | None = None,
+    store: bool | None = None,
 ) -> dict[str, Any]:
     """Build kwargs for ``client.responses.create``."""
     args: dict[str, Any] = {
@@ -1245,6 +1246,9 @@ def _responses_create_args(
         args["text"] = text
     if include:
         args["include"] = list(include)
+    # Only set when explicitly requested (opt-in response memory → store=true).
+    if store is not None:
+        args["store"] = bool(store)
     if _should_send_reasoning_effort(model, reasoning_effort):
         args["reasoning"] = {
             "effort": str(reasoning_effort).strip().lower(),
@@ -1268,6 +1272,7 @@ async def async_responses_create(
     previous_response_id: str | None = None,
     text: dict[str, Any] | None = None,
     include: list[str] | None = None,
+    store: bool | None = None,
 ) -> Any:
     """Call ``responses.create`` and return the raw response object."""
     args = _responses_create_args(
@@ -1283,12 +1288,14 @@ async def async_responses_create(
         previous_response_id=previous_response_id,
         text=text,
         include=include,
+        store=store,
     )
     LOGGER.debug(
-        "responses.create model=%s tools=%s prev=%s cache_key=%s",
+        "responses.create model=%s tools=%s prev=%s store=%s cache_key=%s",
         model,
         [t.get("type") or t.get("name") for t in (tools or [])],
         bool(previous_response_id),
+        store,
         bool(prompt_cache_key),
     )
     return await client.responses.create(**args)

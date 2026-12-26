@@ -83,6 +83,12 @@ from .const import (
     remap_retired_chat_model,
 )
 from .exceptions import TokenLengthExceededError
+from .response_memory import (
+    ResponseMemoryStore,
+    is_previous_response_rejected,
+    latest_user_responses_input,
+    responses_memory_fingerprint,
+)
 from .usage import UsageTracker
 
 # Max number of back and forth with the LLM to generate a response
@@ -742,6 +748,18 @@ class GrokBaseLLMEntity(Entity):
             return None
         return data.get("usage")
 
+    def _response_memory_store(self) -> ResponseMemoryStore | None:
+        data = self.hass.data.get(DOMAIN, {}).get(self.entry.entry_id)
+        if not data:
+            return None
+        store = data.get("response_memory")
+        return store if isinstance(store, ResponseMemoryStore) else None
+
+    def _response_memory_subentry_id(self) -> str | None:
+        if self.subentry is not None:
+            return str(self.subentry.subentry_id)
+        return None
+
     async def _record_usage(
         self,
         model: str,
@@ -1034,13 +1052,15 @@ class GrokBaseLLMEntity(Entity):
         show_citations: bool = False,
         search_filters: dict[str, Any] | None = None,
         code_interpreter: bool = False,
+        response_memory: bool = False,
     ) -> None:
         """Run chat completions + tool loop. Does not depend on ConversationInput.
 
         When ``inline_live_search`` is a non-off Live Search mode and/or
-        ``code_interpreter`` is enabled, runs a Responses API loop with
-        server tools (``web_search`` / ``x_search`` / ``code_interpreter``)
-        alongside HA function tools. Otherwise uses Chat Completions.
+        ``code_interpreter`` / ``response_memory`` is enabled, runs a Responses
+        API loop with server tools (``web_search`` / ``x_search`` /
+        ``code_interpreter``) alongside HA function tools. Otherwise uses Chat
+        Completions.
         """
         opts = options if options is not None else self._llm_options()
         active_model = remap_retired_chat_model(
@@ -1102,10 +1122,17 @@ class GrokBaseLLMEntity(Entity):
                 not in ("", LIVE_SEARCH_OFF)
             )
             use_code_interpreter = bool(code_interpreter)
+            use_response_memory = bool(response_memory)
             # Documents require Responses (input_file + file_id). Images alone
             # stay on Chat Completions. Structured output without documents
-            # also stays on Chat Completions. code_interpreter is Responses-only.
-            use_responses = use_inline or has_documents or use_code_interpreter
+            # also stays on Chat Completions. code_interpreter and
+            # response_memory are Responses-only.
+            use_responses = (
+                use_inline
+                or has_documents
+                or use_code_interpreter
+                or use_response_memory
+            )
             if use_responses and response_format is not None and not has_documents:
                 use_responses = False
 
@@ -1154,6 +1181,7 @@ class GrokBaseLLMEntity(Entity):
                             text=responses_text if has_documents else None,
                             skip_json_strip=structure is not None,
                             code_interpreter=use_code_interpreter,
+                            response_memory=use_response_memory,
                         )
                     else:
                         await self._async_tool_loop(
@@ -1258,6 +1286,7 @@ class GrokBaseLLMEntity(Entity):
         text: dict[str, Any] | None = None,
         skip_json_strip: bool = False,
         code_interpreter: bool = False,
+        response_memory: bool = False,
     ) -> None:
         """Responses loop with server tools + HA function tools.
 
@@ -1268,6 +1297,10 @@ class GrokBaseLLMEntity(Entity):
 
         Also used for document attachments (``input_file`` + ``file_id``) when
         Live Search is off — xAI file chat is Responses-only.
+
+        When ``response_memory`` is on, successful responses are stored with
+        ``store=true`` and the id is remembered per HA ``conversation_id`` so
+        follow-up turns send ``previous_response_id`` plus only the new input.
 
         Final assistant text is delivered via the Assist delta stream so the
         UI is not blank while waiting for a bulk content write. If the
@@ -1328,44 +1361,145 @@ class GrokBaseLLMEntity(Entity):
                     )
         tools = [*server_tools, *ha_tools] or None
 
-        input_items, instructions = chat_messages_to_responses_input(request_messages)
+        full_input_items, full_instructions = chat_messages_to_responses_input(
+            request_messages
+        )
+        input_items: list[dict[str, Any]] = list(full_input_items)
+        instructions = full_instructions
         # Base history for id-less replay; grows with server-side output items.
         replay_base: list[dict[str, Any]] = list(input_items)
         previous_response_id: str | None = None
         last_text: str | None = None
+        use_memory = bool(response_memory)
+        memory_store = self._response_memory_store() if use_memory else None
+        memory_subentry = self._response_memory_subentry_id()
+        # Include resolved model so auto-routing / explicit model changes
+        # invalidate the chain and force a full replay.
+        memory_fp = (
+            responses_memory_fingerprint(
+                full_instructions, tools, model=model
+            )
+            if use_memory
+            else ""
+        )
+        # Document turns upload Files API ids that cleanup deletes after the
+        # turn — do not store a chainable id (and drop any prior id).
+        turn_had_documents = bool(attachment_parts) and any(
+            isinstance(p, dict) and p.get("type") == "input_file"
+            for p in (attachment_parts or [])
+        )
+        chained_from_memory = False
+        if (
+            use_memory
+            and memory_store is not None
+            and chat_log.conversation_id
+        ):
+            if turn_had_documents:
+                memory_store.clear(
+                    chat_log.conversation_id, subentry_id=memory_subentry
+                )
+            else:
+                stored_id = memory_store.get(
+                    chat_log.conversation_id,
+                    memory_fp,
+                    subentry_id=memory_subentry,
+                )
+                if stored_id:
+                    previous_response_id = stored_id
+                    input_items = latest_user_responses_input(full_input_items)
+                    instructions = None
+                    replay_base = list(input_items)
+                    chained_from_memory = True
+
+        async def _create_responses_once() -> Any:
+            """One responses.create; shared by the loop and the memory retry."""
+            use_tools = tools
+            use_text = text if previous_response_id is None or not tools else text
+            if (
+                text is not None
+                and chat_log.content
+                and getattr(chat_log.content[-1], "role", None) == "tool_result"
+            ):
+                use_tools = None
+            return await async_responses_create(
+                client,
+                model=model,
+                input_items=input_items,
+                instructions=instructions if previous_response_id is None else None,
+                max_tokens=options.get(CONF_MAX_TOKENS, default_max_tokens),
+                temperature=options.get(
+                    CONF_TEMPERATURE, RECOMMENDED_TEMPERATURE
+                ),
+                top_p=options.get(CONF_TOP_P, RECOMMENDED_TOP_P),
+                tools=use_tools,
+                reasoning_effort=options.get(CONF_REASONING_EFFORT),
+                prompt_cache_key=chat_log.conversation_id,
+                previous_response_id=previous_response_id,
+                text=use_text,
+                include=include,
+                store=True if use_memory else None,
+            )
+
+        # Cross-turn memory reject → one full-history retry *outside* the
+        # tool-iteration budget so the cap is not consumed by the retry.
+        if chained_from_memory:
+            try:
+                response = await _create_responses_once()
+            except openai.OpenAIError as err:
+                if not is_previous_response_rejected(err):
+                    raise
+                LOGGER.warning(
+                    "previous_response_id rejected (%s); "
+                    "retrying once with full history",
+                    err,
+                )
+                if memory_store is not None and chat_log.conversation_id:
+                    memory_store.clear(
+                        chat_log.conversation_id, subentry_id=memory_subentry
+                    )
+                previous_response_id = None
+                input_items = list(full_input_items)
+                instructions = full_instructions
+                replay_base = list(full_input_items)
+                chained_from_memory = False
+                response = await _create_responses_once()
+            # Seed the loop with this first response (skip re-calling create).
+            first_response: Any | None = response
+            chained_from_memory = False
+        else:
+            first_response = None
 
         for _iteration in range(max_iterations):
-            try:
-                # After tool results with structured output, drop tools so the
-                # model emits the JSON answer (mirrors Chat Completions).
-                use_tools = tools
-                use_text = text if previous_response_id is None or not tools else text
-                if (
-                    text is not None
-                    and chat_log.content
-                    and getattr(chat_log.content[-1], "role", None) == "tool_result"
-                ):
-                    use_tools = None
+            if first_response is not None:
+                response = first_response
+                first_response = None
+            else:
+                try:
+                    response = await _create_responses_once()
+                except openai.OpenAIError:
+                    raise
 
-                response = await async_responses_create(
-                    client,
-                    model=model,
-                    input_items=input_items,
-                    instructions=instructions if previous_response_id is None else None,
-                    max_tokens=options.get(CONF_MAX_TOKENS, default_max_tokens),
-                    temperature=options.get(
-                        CONF_TEMPERATURE, RECOMMENDED_TEMPERATURE
-                    ),
-                    top_p=options.get(CONF_TOP_P, RECOMMENDED_TOP_P),
-                    tools=use_tools,
-                    reasoning_effort=options.get(CONF_REASONING_EFFORT),
-                    prompt_cache_key=chat_log.conversation_id,
-                    previous_response_id=previous_response_id,
-                    text=use_text,
-                    include=include,
-                )
-            except openai.OpenAIError:
-                raise
+            if (
+                use_memory
+                and memory_store is not None
+                and chat_log.conversation_id
+            ):
+                if turn_had_documents:
+                    # Files API uploads are deleted when the turn ends; do not
+                    # leave a chainable id that would reference deleted files.
+                    memory_store.clear(
+                        chat_log.conversation_id, subentry_id=memory_subentry
+                    )
+                else:
+                    new_id = getattr(response, "id", None)
+                    if new_id:
+                        memory_store.put(
+                            chat_log.conversation_id,
+                            str(new_id),
+                            memory_fp,
+                            subentry_id=memory_subentry,
+                            had_documents=False,
+                        )
 
             p_tok, c_tok, cached_tok = extract_usage(response)
             # Code-interpreter tool fees are opt-in only. Do not adjust cost

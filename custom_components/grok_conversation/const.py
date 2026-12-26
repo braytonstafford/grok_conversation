@@ -30,6 +30,8 @@ CONF_LIVE_SEARCH = "live_search"
 CONF_LIVE_SEARCH_STRATEGY = "live_search_strategy"
 # Opt-in xAI Responses server tool ``code_interpreter`` (docs.grok.com Tools).
 CONF_CODE_INTERPRETER = "code_interpreter"
+# Opt-in Responses previous_response_id memory (store=true; 30-day xAI retention).
+CONF_RESPONSE_MEMORY = "response_memory"
 CONF_SHOW_CITATIONS = "show_citations"
 CONF_SEND_USER_NAME = "send_user_name"
 CONF_LOCATION_CONTEXT = "location_context"
@@ -168,6 +170,7 @@ CONVERSATION_OPTION_KEYS = frozenset(
         CONF_LIVE_SEARCH,
         CONF_LIVE_SEARCH_STRATEGY,
         CONF_CODE_INTERPRETER,
+        CONF_RESPONSE_MEMORY,
         CONF_SHOW_CITATIONS,
         CONF_SEND_USER_NAME,
         CONF_INTERACTION_MODE,
@@ -199,6 +202,7 @@ RECOMMENDED_LIVE_SEARCH = "off"
 # Missing / unknown strategy → presearch (backward compatible with #26 two-pass).
 RECOMMENDED_LIVE_SEARCH_STRATEGY = "presearch"
 RECOMMENDED_CODE_INTERPRETER = False
+RECOMMENDED_RESPONSE_MEMORY = False
 RECOMMENDED_SHOW_CITATIONS = True
 RECOMMENDED_SEND_USER_NAME = True
 RECOMMENDED_LOCATION_CONTEXT = ""

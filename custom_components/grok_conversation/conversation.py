@@ -32,6 +32,7 @@ from .const import (
     CONF_HOME_CONTEXT,
     CONF_INTERACTION_MODE,
     CONF_CODE_INTERPRETER,
+    CONF_RESPONSE_MEMORY,
     CONF_LIVE_SEARCH,
     CONF_LIVE_SEARCH_STRATEGY,
     CONF_LOCATION_CONTEXT,
@@ -57,6 +58,7 @@ from .const import (
     RECOMMENDED_HOME_CONTEXT,
     RECOMMENDED_INTERACTION_MODE,
     RECOMMENDED_CODE_INTERPRETER,
+    RECOMMENDED_RESPONSE_MEMORY,
     RECOMMENDED_LIVE_SEARCH,
     RECOMMENDED_LIVE_SEARCH_STRATEGY,
     RECOMMENDED_MAX_TOKENS,
@@ -521,16 +523,19 @@ class OpenAIConversationEntity(
         code_interpreter = bool(
             options.get(CONF_CODE_INTERPRETER, RECOMMENDED_CODE_INTERPRETER)
         )
+        response_memory = bool(
+            options.get(CONF_RESPONSE_MEMORY, RECOMMENDED_RESPONSE_MEMORY)
+        )
         use_inline = bool(
             live_search
             and live_search != LIVE_SEARCH_OFF
             and search_strategy == LIVE_SEARCH_STRATEGY_INLINE
         )
-        # Presearch + code_interpreter: keep the legacy search brief, then run
-        # the Responses loop with CI (search tools are not re-attached). Inline
-        # (or CI alone) enters the Responses loop directly.
+        # Presearch + CI/memory: keep the legacy search brief, then run the
+        # Responses loop (search tools are not re-attached). Inline, CI alone,
+        # or response_memory alone enters the Responses loop directly.
         use_responses_loop = use_inline or (
-            code_interpreter
+            (code_interpreter or response_memory)
             and not (
                 live_search
                 and live_search != LIVE_SEARCH_OFF
@@ -551,6 +556,7 @@ class OpenAIConversationEntity(
                     show_citations=show_citations_effective,
                     search_filters=search_filters,
                     code_interpreter=code_interpreter,
+                    response_memory=response_memory,
                 )
             except HomeAssistantError:
                 raise
@@ -660,6 +666,7 @@ class OpenAIConversationEntity(
                     and not ha_tools_available
                     and not has_attachments
                     and not code_interpreter
+                    and not response_memory
                 ):
                     # Search-only path (chat_only or no LLM HASS API)
                     async for _ in chat_log.async_add_assistant_content(
@@ -681,11 +688,15 @@ class OpenAIConversationEntity(
                     )
 
                 if text and (
-                    ha_tools_available or has_attachments or code_interpreter
+                    ha_tools_available
+                    or has_attachments
+                    or code_interpreter
+                    or response_memory
                 ):
                     # Two-pass (#26): inject live findings into the tool /
-                    # attachment / code_interpreter loop so Assist control,
-                    # documents/images, live search, and CI work together.
+                    # attachment / code_interpreter / memory loop so Assist
+                    # control, documents/images, live search, and CI work
+                    # together.
                     brief = text.strip()
                     if len(brief) > 4000:
                         brief = brief[:4000] + "…"
@@ -728,8 +739,8 @@ class OpenAIConversationEntity(
                 )
 
         # Shared chat-completions + tool loop (entity base). When
-        # code_interpreter is on after a presearch brief, this enters the
-        # Responses loop with CI (search tools stay off — brief already ran).
+        # code_interpreter / response_memory is on after a presearch brief,
+        # this enters the Responses loop (search tools stay off — brief ran).
         try:
             await self._async_handle_chat_log(
                 chat_log,
@@ -740,6 +751,7 @@ class OpenAIConversationEntity(
                 service="conversation",
                 fallback_model=fallback_model,
                 code_interpreter=code_interpreter,
+                response_memory=response_memory,
             )
         except HomeAssistantError:
             raise
