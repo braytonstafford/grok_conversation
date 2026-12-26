@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import date
 from typing import Any
@@ -18,12 +19,16 @@ from .const import (
     CONF_SEARCH_TO_DATE,
     LIVE_SEARCH_FULL,
     LIVE_SEARCH_OFF,
+    LIVE_SEARCH_STRATEGY_INLINE,
+    LIVE_SEARCH_STRATEGY_OPTIONS,
+    LIVE_SEARCH_STRATEGY_PRESEARCH,
     LIVE_SEARCH_WEB,
     LIVE_SEARCH_X,
     LOGGER,
     RECOMMENDED_CHAT_MODEL,
     RECOMMENDED_FALLBACK_MODEL,
     RECOMMENDED_FAST_MODEL,
+    RECOMMENDED_LIVE_SEARCH_STRATEGY,
     RETIRED_MODELS,
     SEARCH_DOMAIN_FILTER_MAX,
     SEARCH_X_HANDLE_FILTER_MAX,
@@ -272,6 +277,217 @@ def search_filters_from_options(options: dict[str, Any] | None) -> dict[str, Any
         "from_date": from_date,
         "to_date": to_date,
     }
+
+
+def normalize_live_search_strategy(value: Any) -> str:
+    """Return a valid live-search strategy; missing/unknown → presearch (BC)."""
+    if value is None:
+        return RECOMMENDED_LIVE_SEARCH_STRATEGY
+    strategy = str(value).strip().lower()
+    if strategy in LIVE_SEARCH_STRATEGY_OPTIONS:
+        return strategy
+    if strategy in ("two-pass", "two_pass", "legacy", "brief"):
+        return LIVE_SEARCH_STRATEGY_PRESEARCH
+    if strategy in ("in_loop", "in-loop", "mixed", "tools"):
+        return LIVE_SEARCH_STRATEGY_INLINE
+    LOGGER.warning(
+        "Unknown live_search_strategy %r; using %s",
+        value,
+        RECOMMENDED_LIVE_SEARCH_STRATEGY,
+    )
+    return RECOMMENDED_LIVE_SEARCH_STRATEGY
+
+
+def chat_tool_to_responses_function(tool: dict[str, Any]) -> dict[str, Any]:
+    """Convert a Chat Completions function tool dict to Responses flat format."""
+    if tool.get("type") == "function" and isinstance(tool.get("function"), dict):
+        fn = tool["function"]
+        return {
+            "type": "function",
+            "name": fn.get("name") or "",
+            "description": fn.get("description") or "",
+            "parameters": fn.get("parameters")
+            or {"type": "object", "properties": {}},
+        }
+    # Already flat / Responses-shaped
+    if tool.get("type") == "function" and "name" in tool:
+        return {
+            "type": "function",
+            "name": tool.get("name") or "",
+            "description": tool.get("description") or "",
+            "parameters": tool.get("parameters")
+            or {"type": "object", "properties": {}},
+        }
+    return tool
+
+
+def chat_messages_to_responses_input(
+    messages: list[dict[str, Any]],
+    *,
+    system_prompt: str | None = None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Convert chat-style messages to Responses ``input`` + ``instructions``."""
+    input_items: list[dict[str, Any]] = []
+    sys_parts: list[str] = []
+    if system_prompt:
+        sys_parts.append(system_prompt)
+    for msg in messages:
+        role = msg.get("role")
+        content = msg.get("content")
+        if role == "system":
+            if isinstance(content, str) and content:
+                sys_parts.append(content)
+            continue
+        if role == "tool":
+            # Prior tool results from Chat Completions history → function_call_output
+            call_id = msg.get("tool_call_id") or ""
+            if call_id:
+                input_items.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": str(content or ""),
+                    }
+                )
+            continue
+        if role == "assistant" and msg.get("tool_calls"):
+            # Replay prior assistant function calls when rebuilding history
+            if isinstance(content, str) and content:
+                input_items.append({"role": "assistant", "content": content})
+            for tc in msg.get("tool_calls") or []:
+                fn = tc.get("function") if isinstance(tc, dict) else None
+                if not isinstance(fn, dict):
+                    continue
+                input_items.append(
+                    {
+                        "type": "function_call",
+                        "call_id": tc.get("id") or "",
+                        "name": fn.get("name") or "",
+                        "arguments": fn.get("arguments") or "{}",
+                    }
+                )
+            continue
+        if role not in ("user", "assistant"):
+            continue
+        if isinstance(content, list):
+            input_items.append({"role": role, "content": content})
+        else:
+            input_items.append({"role": role, "content": str(content or "")})
+    instructions = "\n\n".join(sys_parts) if sys_parts else None
+    return input_items, instructions
+
+
+def extract_responses_function_calls(response: Any) -> list[dict[str, str]]:
+    """Return client-side function_call items from a Responses payload.
+
+    Server tools (``web_search`` / ``x_search``) are executed by xAI and do
+    not appear here. Each item is ``{call_id, name, arguments}``.
+    """
+    calls: list[dict[str, str]] = []
+    output = getattr(response, "output", None) or []
+    for item in output:
+        item_type = getattr(item, "type", None)
+        if item_type is None and isinstance(item, dict):
+            item_type = item.get("type")
+        if item_type != "function_call":
+            continue
+        if isinstance(item, dict):
+            call_id = str(item.get("call_id") or item.get("id") or "")
+            name = str(item.get("name") or "")
+            arguments = item.get("arguments") or "{}"
+        else:
+            call_id = str(
+                getattr(item, "call_id", None) or getattr(item, "id", None) or ""
+            )
+            name = str(getattr(item, "name", None) or "")
+            arguments = getattr(item, "arguments", None) or "{}"
+        if not isinstance(arguments, str):
+            try:
+                arguments = json.dumps(arguments)
+            except TypeError:
+                arguments = "{}"
+        if call_id and name:
+            calls.append(
+                {"call_id": call_id, "name": name, "arguments": arguments}
+            )
+    return calls
+
+
+def responses_output_item_to_input(item: Any) -> dict[str, Any] | None:
+    """Serialize a Responses ``output`` item for replay as ``input``.
+
+    Used when ``previous_response_id`` is missing so server-side search /
+    reasoning items are not dropped from the next turn.
+    """
+    if item is None:
+        return None
+    if isinstance(item, dict):
+        return dict(item)
+    dump = getattr(item, "model_dump", None)
+    if callable(dump):
+        try:
+            data = dump(exclude_none=True)
+            if isinstance(data, dict) and data.get("type"):
+                return data
+        except Exception:  # noqa: BLE001
+            pass
+
+    item_type = getattr(item, "type", None)
+    if not item_type:
+        return None
+    if item_type == "function_call":
+        return {
+            "type": "function_call",
+            "call_id": str(
+                getattr(item, "call_id", None) or getattr(item, "id", None) or ""
+            ),
+            "name": str(getattr(item, "name", None) or ""),
+            "arguments": getattr(item, "arguments", None) or "{}",
+        }
+    if item_type == "message":
+        content = getattr(item, "content", None) or []
+        parts: list[dict[str, Any]] = []
+        for part in content:
+            if isinstance(part, dict):
+                parts.append(part)
+                continue
+            ptype = getattr(part, "type", None)
+            text = getattr(part, "text", None)
+            if ptype and text is not None:
+                parts.append({"type": ptype, "text": text})
+        role = getattr(item, "role", None) or "assistant"
+        return {"type": "message", "role": role, "content": parts}
+    # Best-effort for web_search_call / custom_tool_call / reasoning / etc.
+    payload: dict[str, Any] = {"type": item_type}
+    for attr in (
+        "id",
+        "status",
+        "action",
+        "query",
+        "queries",
+        "results",
+        "summary",
+        "content",
+        "name",
+        "input",
+        "output",
+        "arguments",
+        "call_id",
+    ):
+        val = getattr(item, attr, None)
+        if val is not None:
+            payload[attr] = val
+    return payload if len(payload) > 1 else {"type": item_type}
+
+
+def responses_output_to_input_items(response: Any) -> list[dict[str, Any]]:
+    """Convert all Responses ``output`` items into replayable ``input`` dicts."""
+    items: list[dict[str, Any]] = []
+    for item in getattr(response, "output", None) or []:
+        converted = responses_output_item_to_input(item)
+        if converted:
+            items.append(converted)
+    return items
 
 
 def build_live_search_tools(
@@ -668,6 +884,81 @@ async def async_chat_completion_stream(
     return await client.chat.completions.create(**args)
 
 
+def _responses_create_args(
+    *,
+    model: str,
+    input_items: list[dict[str, Any]],
+    instructions: str | None = None,
+    max_tokens: int | None = None,
+    temperature: float | None = None,
+    top_p: float | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    reasoning_effort: str | None = None,
+    prompt_cache_key: str | None = None,
+    previous_response_id: str | None = None,
+) -> dict[str, Any]:
+    """Build kwargs for ``client.responses.create``."""
+    args: dict[str, Any] = {
+        "model": model,
+        "input": input_items,
+    }
+    if instructions:
+        args["instructions"] = instructions
+    if max_tokens is not None:
+        args["max_output_tokens"] = max_tokens
+    if temperature is not None:
+        args["temperature"] = temperature
+    if top_p is not None:
+        args["top_p"] = top_p
+    if tools:
+        args["tools"] = tools
+    if previous_response_id:
+        args["previous_response_id"] = previous_response_id
+    if _should_send_reasoning_effort(model, reasoning_effort):
+        args["reasoning"] = {
+            "effort": str(reasoning_effort).strip().lower(),
+        }
+    apply_prompt_cache_key(args, prompt_cache_key)
+    return args
+
+
+async def async_responses_create(
+    client: openai.AsyncClient,
+    *,
+    model: str,
+    input_items: list[dict[str, Any]],
+    instructions: str | None = None,
+    max_tokens: int | None = None,
+    temperature: float | None = None,
+    top_p: float | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    reasoning_effort: str | None = None,
+    prompt_cache_key: str | None = None,
+    previous_response_id: str | None = None,
+) -> Any:
+    """Call ``responses.create`` and return the raw response object."""
+    args = _responses_create_args(
+        model=model,
+        input_items=input_items,
+        instructions=instructions,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        top_p=top_p,
+        tools=tools,
+        reasoning_effort=reasoning_effort,
+        prompt_cache_key=prompt_cache_key,
+        previous_response_id=previous_response_id,
+    )
+    LOGGER.debug(
+        "responses.create model=%s tools=%s prev=%s cache_key=%s",
+        model,
+        [t.get("type") or t.get("name") for t in (tools or [])],
+        bool(previous_response_id),
+        bool(prompt_cache_key),
+    )
+    return await client.responses.create(**args)
+
+
 async def async_responses_completion(
     client: openai.AsyncClient,
     *,
@@ -701,56 +992,23 @@ async def async_responses_completion(
         from_date=from_date,
         to_date=to_date,
     )
-    # Convert chat-style messages to Responses `input`
-    input_items: list[dict[str, Any]] = []
-    sys_parts: list[str] = []
-    if system_prompt:
-        sys_parts.append(system_prompt)
-    for msg in messages:
-        role = msg.get("role")
-        content = msg.get("content")
-        if role == "system":
-            if isinstance(content, str) and content:
-                sys_parts.append(content)
-            continue
-        if role not in ("user", "assistant"):
-            continue
-        if isinstance(content, list):
-            # multimodal
-            input_items.append({"role": role, "content": content})
-        else:
-            input_items.append({"role": role, "content": str(content or "")})
-
-    args: dict[str, Any] = {
-        "model": model,
-        "input": input_items,
-    }
-    if sys_parts:
-        args["instructions"] = "\n\n".join(sys_parts)
-    if max_tokens is not None:
-        # Responses API uses max_output_tokens
-        args["max_output_tokens"] = max_tokens
-    if temperature is not None:
-        args["temperature"] = temperature
-    if top_p is not None:
-        args["top_p"] = top_p
-    if tools:
-        args["tools"] = tools
-    if _should_send_reasoning_effort(model, reasoning_effort):
-        args["reasoning"] = {
-            "effort": str(reasoning_effort).strip().lower(),
-        }
-    apply_prompt_cache_key(args, prompt_cache_key)
-
-    LOGGER.debug(
-        "responses.create model=%s live_search=%s tools=%s cache_key=%s",
-        model,
-        live_search,
-        [t.get("type") for t in tools],
-        bool(prompt_cache_key),
+    input_items, instructions = chat_messages_to_responses_input(
+        messages, system_prompt=system_prompt
     )
+
     try:
-        response = await client.responses.create(**args)
+        response = await async_responses_create(
+            client,
+            model=model,
+            input_items=input_items,
+            instructions=instructions,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            tools=tools or None,
+            reasoning_effort=reasoning_effort,
+            prompt_cache_key=prompt_cache_key,
+        )
     except Exception as err:  # noqa: BLE001 - surface as OpenAIError-compatible
         LOGGER.warning("Responses API failed (%s); caller may fall back", err)
         raise

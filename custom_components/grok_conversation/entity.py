@@ -33,7 +33,16 @@ ToolResult = getattr(llm, "ToolResult", None)
 from .api_helpers import (
     async_chat_completion,
     async_chat_completion_stream,
+    async_responses_create,
+    build_live_search_tools,
+    chat_messages_to_responses_input,
+    chat_tool_to_responses_function,
+    extract_responses_citations,
+    extract_responses_function_calls,
+    extract_responses_text,
     extract_usage,
+    format_citations,
+    responses_output_to_input_items,
 )
 from .const import (
     CONF_BUDGET_WARN_USD,
@@ -45,6 +54,7 @@ from .const import (
     CONF_TOP_P,
     CONF_VISION_MODEL,
     DOMAIN,
+    LIVE_SEARCH_OFF,
     LOGGER,
     RECOMMENDED_AI_TASK_MAX_TOKENS,
     RECOMMENDED_CHAT_MODEL,
@@ -870,8 +880,16 @@ class GrokBaseLLMEntity(Entity):
         agent_id: str | None = None,
         service: str = "conversation",
         fallback_model: str | None = None,
+        inline_live_search: str | None = None,
+        show_citations: bool = False,
+        search_filters: dict[str, Any] | None = None,
     ) -> None:
-        """Run chat completions + tool loop. Does not depend on ConversationInput."""
+        """Run chat completions + tool loop. Does not depend on ConversationInput.
+
+        When ``inline_live_search`` is a non-off Live Search mode, runs a
+        Responses API loop with ``web_search`` / ``x_search`` server tools
+        alongside HA function tools (item 3). Otherwise uses Chat Completions.
+        """
         opts = options if options is not None else self._llm_options()
         active_model = remap_retired_chat_model(
             model or opts.get(CONF_CHAT_MODEL),
@@ -903,6 +921,14 @@ class GrokBaseLLMEntity(Entity):
                 },
             }
 
+        use_inline = bool(
+            inline_live_search
+            and str(inline_live_search).strip().lower() not in ("", LIVE_SEARCH_OFF)
+        )
+        # Structured AI Task output stays on Chat Completions.
+        if use_inline and response_format is not None:
+            use_inline = False
+
         models_to_try = [active_model]
         raw_fb = (
             fallback_model
@@ -927,19 +953,35 @@ class GrokBaseLLMEntity(Entity):
             )
             content_checkpoint = len(chat_log.content)
             try:
-                await self._async_tool_loop(
-                    chat_log=chat_log,
-                    messages=attempt_messages,
-                    model=try_model,
-                    options=opts,
-                    client=client,
-                    agent_id=agent,
-                    service=service,
-                    response_format=response_format,
-                    attachment_parts=attachment_parts,
-                    max_iterations=max_iterations,
-                    skip_json_strip=structure is not None,
-                )
+                if use_inline:
+                    await self._async_responses_inline_search_loop(
+                        chat_log=chat_log,
+                        messages=attempt_messages,
+                        model=try_model,
+                        options=opts,
+                        client=client,
+                        agent_id=agent,
+                        service=service,
+                        live_search=str(inline_live_search),
+                        show_citations=show_citations,
+                        search_filters=search_filters or {},
+                        attachment_parts=attachment_parts,
+                        max_iterations=max_iterations,
+                    )
+                else:
+                    await self._async_tool_loop(
+                        chat_log=chat_log,
+                        messages=attempt_messages,
+                        model=try_model,
+                        options=opts,
+                        client=client,
+                        agent_id=agent,
+                        service=service,
+                        response_format=response_format,
+                        attachment_parts=attachment_parts,
+                        max_iterations=max_iterations,
+                        skip_json_strip=structure is not None,
+                    )
                 return
             except openai.RateLimitError as err:
                 last_error = err
@@ -970,6 +1012,288 @@ class GrokBaseLLMEntity(Entity):
                 "Rate limited or insufficient funds"
             ) from last_error
         raise HomeAssistantError(f"Error talking to xAI: {last_error}") from last_error
+
+    async def _async_deliver_assistant_text(
+        self,
+        chat_log: conversation.ChatLog,
+        agent_id: str,
+        text: str,
+    ) -> None:
+        """Add final assistant text, preferring the Assist delta stream.
+
+        Inline Live Search uses non-streaming ``responses.create`` (server
+        tools + function calls). Delivering the finished answer through
+        ``async_add_delta_content_stream`` keeps Assist from sitting blank
+        until a single bulk ``async_add_assistant_content`` lands.
+        """
+        if not text:
+            return
+        if hasattr(chat_log, "async_add_delta_content_stream"):
+
+            async def _delta_chunks() -> AsyncGenerator[
+                conversation.AssistantContentDeltaDict, None
+            ]:
+                yield {"role": "assistant"}
+                # Chunk so the delta listener can paint progressively.
+                size = 48
+                for i in range(0, len(text), size):
+                    yield {"content": text[i : i + size]}
+
+            async for _ in chat_log.async_add_delta_content_stream(
+                agent_id, _delta_chunks()
+            ):
+                pass
+            return
+        async for _ in chat_log.async_add_assistant_content(
+            conversation.AssistantContent(agent_id=agent_id, content=text)
+        ):
+            pass
+
+    async def _async_responses_inline_search_loop(
+        self,
+        *,
+        chat_log: conversation.ChatLog,
+        messages: list[dict[str, Any]] | None,
+        model: str,
+        options: dict[str, Any],
+        client: Any,
+        agent_id: str,
+        service: str,
+        live_search: str,
+        show_citations: bool,
+        search_filters: dict[str, Any],
+        attachment_parts: list[dict[str, Any]] | None,
+        max_iterations: int,
+    ) -> None:
+        """Responses loop with web_search/x_search + HA function tools.
+
+        Server-side search tools run inside xAI. Client-side ``function_call``
+        items execute through the HA LLM API, then continue via
+        ``previous_response_id`` + ``function_call_output``.
+
+        Final assistant text is delivered via the Assist delta stream so the
+        UI is not blank while waiting for a bulk content write. If the
+        iteration cap is hit, the best text gathered so far is returned
+        (matching the Chat Completions loop) instead of raising.
+        """
+        default_max_tokens = (
+            RECOMMENDED_AI_TASK_MAX_TOKENS
+            if service == "ai_task"
+            else RECOMMENDED_MAX_TOKENS
+        )
+        working_messages = messages
+        if working_messages is None:
+            request_messages = self._messages_from_chat_log(
+                chat_log, attachment_parts=attachment_parts
+            )
+        else:
+            request_messages = list(working_messages)
+            if attachment_parts:
+                for i in range(len(request_messages) - 1, -1, -1):
+                    if request_messages[i].get("role") == "user":
+                        content = request_messages[i].get("content")
+                        if isinstance(content, str):
+                            request_messages[i] = {
+                                **request_messages[i],
+                                "content": [
+                                    {"type": "text", "text": content},
+                                    *attachment_parts,
+                                ],
+                            }
+                        break
+
+        search_tools = build_live_search_tools(live_search, **search_filters)
+        ha_tools: list[dict[str, Any]] = []
+        if chat_log.llm_api:
+            for tool in chat_log.llm_api.tools:
+                try:
+                    ha_tools.append(
+                        chat_tool_to_responses_function(
+                            format_tool(tool, chat_log.llm_api.custom_serializer)
+                        )
+                    )
+                except Exception as err:  # noqa: BLE001
+                    LOGGER.warning(
+                        "Skipping tool %s due to schema error: %s",
+                        getattr(tool, "name", "?"),
+                        err,
+                    )
+        tools = [*search_tools, *ha_tools] or None
+
+        input_items, instructions = chat_messages_to_responses_input(request_messages)
+        # Base history for id-less replay; grows with server-side output items.
+        replay_base: list[dict[str, Any]] = list(input_items)
+        previous_response_id: str | None = None
+        last_text: str | None = None
+
+        for _iteration in range(max_iterations):
+            try:
+                response = await async_responses_create(
+                    client,
+                    model=model,
+                    input_items=input_items,
+                    instructions=instructions if previous_response_id is None else None,
+                    max_tokens=options.get(CONF_MAX_TOKENS, default_max_tokens),
+                    temperature=options.get(
+                        CONF_TEMPERATURE, RECOMMENDED_TEMPERATURE
+                    ),
+                    top_p=options.get(CONF_TOP_P, RECOMMENDED_TOP_P),
+                    tools=tools,
+                    reasoning_effort=options.get(CONF_REASONING_EFFORT),
+                    prompt_cache_key=chat_log.conversation_id,
+                    previous_response_id=previous_response_id,
+                )
+            except openai.OpenAIError:
+                raise
+
+            p_tok, c_tok, cached_tok = extract_usage(response)
+            await self._record_usage(
+                model,
+                p_tok,
+                c_tok,
+                service=service,
+                cached_tokens=cached_tok,
+            )
+            if response.usage:
+                chat_log.async_trace(
+                    {
+                        "stats": {
+                            "input_tokens": getattr(
+                                response.usage, "input_tokens", None
+                            )
+                            or getattr(response.usage, "prompt_tokens", 0)
+                            or 0,
+                            "output_tokens": getattr(
+                                response.usage, "output_tokens", None
+                            )
+                            or getattr(response.usage, "completion_tokens", 0)
+                            or 0,
+                        }
+                    }
+                )
+
+            function_calls = extract_responses_function_calls(response)
+            text = extract_responses_text(response)
+            if show_citations and not function_calls:
+                text = text + format_citations(extract_responses_citations(response))
+            if text:
+                last_text = text
+
+            if not function_calls:
+                if text:
+                    await self._async_deliver_assistant_text(
+                        chat_log, agent_id, text
+                    )
+                    if working_messages is not None:
+                        working_messages.append(
+                            {"role": "assistant", "content": text}
+                        )
+                return
+
+            # Build ToolInputs for HA; seed parse errors like Chat Completions path.
+            mock_tcs = [
+                SimpleNamespace(
+                    id=fc["call_id"],
+                    function=SimpleNamespace(
+                        name=fc["name"], arguments=fc["arguments"]
+                    ),
+                )
+                for fc in function_calls
+            ]
+            ha_tool_calls, parse_errors = self._openai_tool_calls_to_ha(mock_tcs)
+            assistant_content = conversation.AssistantContent(
+                agent_id=agent_id,
+                content=text or None,
+                tool_calls=ha_tool_calls,
+            )
+            tool_call_tasks: dict[str, Any] | None = None
+            if parse_errors:
+
+                async def _const_result(payload: dict[str, Any]) -> Any:
+                    if ToolResult is not None:
+                        return ToolResult(data=payload, error=True)
+                    return payload
+
+                tool_call_tasks = {
+                    call_id: self.hass.async_create_task(
+                        _const_result(payload),
+                        name=f"llm_tool_parse_error_{call_id}",
+                    )
+                    for call_id, payload in parse_errors.items()
+                }
+
+            function_outputs: list[dict[str, Any]] = []
+            if working_messages is not None:
+                working_messages.append(
+                    {
+                        "role": "assistant",
+                        "content": text or None,
+                        "tool_calls": [
+                            {
+                                "id": fc["call_id"],
+                                "type": "function",
+                                "function": {
+                                    "name": fc["name"],
+                                    "arguments": fc["arguments"],
+                                },
+                            }
+                            for fc in function_calls
+                        ],
+                    }
+                )
+
+            async for tool_response in chat_log.async_add_assistant_content(
+                assistant_content,
+                tool_call_tasks=tool_call_tasks,
+            ):
+                tool_result = getattr(tool_response, "result", None)
+                if tool_result is None:
+                    tool_result = getattr(tool_response, "tool_result", None)
+                payload = _tool_result_payload(tool_result)
+                function_outputs.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": tool_response.tool_call_id,
+                        "output": payload,
+                    }
+                )
+                if working_messages is not None:
+                    working_messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tool_response.tool_call_id,
+                            "content": payload,
+                        }
+                    )
+
+            previous_response_id = getattr(response, "id", None) or None
+            if previous_response_id:
+                input_items = function_outputs
+                instructions = None
+            else:
+                # Provider omitted id — replay base + server-side output
+                # (web_search_call / reasoning / function_call) + our outputs
+                # so earlier search context survives.
+                LOGGER.debug(
+                    "Responses id missing; replaying output items including "
+                    "server-side search/reasoning"
+                )
+                replay_base.extend(responses_output_to_input_items(response))
+                replay_base.extend(function_outputs)
+                input_items = list(replay_base)
+                instructions = None
+                previous_response_id = None
+
+        # Match Chat Completions: stop after the cap and keep what we have.
+        LOGGER.warning(
+            "Exceeded maximum tool iterations (%s) with inline live search; "
+            "returning best answer so far",
+            max_iterations,
+        )
+        if last_text:
+            await self._async_deliver_assistant_text(chat_log, agent_id, last_text)
+            if working_messages is not None:
+                working_messages.append({"role": "assistant", "content": last_text})
 
     async def _async_tool_loop_stream(
         self,

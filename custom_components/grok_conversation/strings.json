@@ -65,6 +65,7 @@
           "llm_hass_api": "[%key:common::config_flow::data::llm_hass_api%]",
           "recommended": "Use recommended sampling settings",
           "live_search": "Live Search (Web / X)",
+          "live_search_strategy": "Live Search strategy",
           "search_allowed_domains": "Web search allowed domains",
           "search_excluded_domains": "Web search excluded domains",
           "search_allowed_x_handles": "X search allowed handles",
@@ -92,7 +93,8 @@
         "data_description": {
           "prompt": "Instruct how the LLM should respond. This can be a template.",
           "reasoning_effort": "Controls reasoning effort for Grok reasoning models (provider default / low / medium / high). Provider default omits the parameter so xAI applies its own default (often high); it does not disable reasoning.",
-          "live_search": "Enable xAI server-side Web and/or X search. Works with Assist tools (two-pass: search brief → tool loop).",
+          "live_search": "Enable xAI server-side Web and/or X search. Works with Assist tools.",
+          "live_search_strategy": "In-loop: model chooses web_search / x_search beside HA tools in one Responses loop. Pre-search (default): legacy two-pass (search brief → Chat Completions tool loop). Existing entries without this option keep pre-search.",
           "search_allowed_domains": "Optional. Comma/newline-separated domains (max 5). When set, web search only uses these domains. Do not combine with excluded domains.",
           "search_excluded_domains": "Optional. Comma/newline-separated domains (max 5) to skip. Ignored when allowed domains are set.",
           "search_allowed_x_handles": "Optional. Comma/newline-separated X handles without @ (max 20). When set, X search only uses these accounts. Do not combine with excluded handles.",
