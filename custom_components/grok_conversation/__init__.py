@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import inspect
 from mimetypes import guess_file_type
 from pathlib import Path
 from types import MappingProxyType
@@ -1537,17 +1538,43 @@ def _migrate_conversation_entity_unique_id(
         )
 
     device_registry = dr.async_get(hass)
-    device = device_registry.async_get_device_by_identifier(
-        (DOMAIN, entry.entry_id), entry.entry_id
+    # Prefer the HA 2026.10+ lookup when present; fall back for 2026.7.
+    get_by_identifier = getattr(
+        device_registry, "async_get_device_by_identifier", None
     )
+    if get_by_identifier is not None:
+        device = get_by_identifier((DOMAIN, entry.entry_id), entry.entry_id)
+    else:
+        device = device_registry.async_get_device(
+            identifiers={(DOMAIN, entry.entry_id)}
+        )
     if device is None:
         return
-    device_registry.async_update_device(
-        device.id,
-        new_identifiers={(DOMAIN, subentry.subentry_id)},
-        new_config_entry_id=entry.entry_id,
-        new_config_subentry_id=subentry.subentry_id,
-    )
+
+    # HA 2026.10+ replaced add/remove_config_subentry_id with new_config_*_id.
+    update_params = inspect.signature(
+        device_registry.async_update_device
+    ).parameters
+    if "new_config_subentry_id" in update_params:
+        device_registry.async_update_device(
+            device.id,
+            new_identifiers={(DOMAIN, subentry.subentry_id)},
+            new_config_entry_id=entry.entry_id,
+            new_config_subentry_id=subentry.subentry_id,
+        )
+    else:
+        # HA 2026.7: retarget identifiers, then swap parent (None) for subentry.
+        device_registry.async_update_device(
+            device.id,
+            new_identifiers={(DOMAIN, subentry.subentry_id)},
+            add_config_entry_id=entry.entry_id,
+            add_config_subentry_id=subentry.subentry_id,
+        )
+        device_registry.async_update_device(
+            device.id,
+            remove_config_entry_id=entry.entry_id,
+            remove_config_subentry_id=None,
+        )
 
 
 def _migrate_retired_model_keys(data: dict[str, Any]) -> list[tuple[str, str, str]]:

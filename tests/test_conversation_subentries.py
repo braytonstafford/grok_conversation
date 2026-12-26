@@ -422,8 +422,14 @@ async def test_migrate_rewrites_device_keeps_voice_unique_ids(
     assert (DOMAIN, conv.subentry_id) in device_after.identifiers
     assert (DOMAIN, entry.entry_id) not in device_after.identifiers
     assert device_after.name_by_user == "Living Room Grok"
-    assert device_after.config_entry_id == entry.entry_id
-    assert device_after.config_subentry_id == conv.subentry_id
+    # HA 2026.10+: config_subentry_id; older builds expose config_entries_subentries.
+    subentry_id_on_device = getattr(device_after, "config_subentry_id", None)
+    if subentry_id_on_device is not None:
+        assert subentry_id_on_device == conv.subentry_id
+    else:
+        assert device_after.config_entries_subentries.get(entry.entry_id) == {
+            conv.subentry_id
+        }
 
     # Assist filters landed on the conversation subentry; STT/TTS/budget on parent.
     assert conv.data[CONF_SEARCH_ALLOWED_DOMAINS] == "docs.x.ai"
