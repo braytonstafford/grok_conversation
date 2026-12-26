@@ -449,6 +449,93 @@ async def test_migrate_rewrites_device_keeps_voice_unique_ids(
     )
 
 
+async def test_migrate_skips_device_rewrite_on_identifier_collision(
+    hass: HomeAssistant, mock_openai_client: MagicMock
+) -> None:
+    """Collision on (DOMAIN, subentry_id) skips rewrite; migration still finishes."""
+    from homeassistant.helpers import device_registry as dr
+
+    assert await async_setup_component(hass, "homeassistant", {})
+    await hass.async_block_till_done()
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="xAI Grok",
+        data={CONF_API_KEY: "collision-key"},
+        options=dict(RECOMMENDED_OPTIONS),
+        version=1,
+        minor_version=3,
+        subentries_data=[
+            {
+                "subentry_type": "conversation",
+                "title": "Grok Conversation",
+                "data": dict(RECOMMENDED_CONVERSATION_OPTIONS),
+                "unique_id": None,
+            },
+            {
+                "subentry_type": "ai_task_data",
+                "title": "Grok AI Task",
+                "data": dict(RECOMMENDED_AI_TASK_OPTIONS),
+                "unique_id": None,
+            },
+        ],
+    )
+    entry.add_to_hass(hass)
+    conv = next(
+        s for s in entry.subentries.values() if s.subentry_type == "conversation"
+    )
+
+    device_registry = dr.async_get(hass)
+    old_device = device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, entry.entry_id)},
+        manufacturer="xAI",
+        model="Grok",
+        name="Old shared",
+        entry_type=dr.DeviceEntryType.SERVICE,
+    )
+    # Target identifier already taken (e.g. prior remint or forced re-run).
+    colliding = device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, conv.subentry_id)},
+        manufacturer="xAI",
+        model="Grok",
+        name="Already reminted",
+        entry_type=dr.DeviceEntryType.SERVICE,
+    )
+    assert colliding.id != old_device.id
+
+    registry = er.async_get(hass)
+    registry.async_get_or_create(
+        "conversation",
+        DOMAIN,
+        entry.entry_id,
+        config_entry=entry,
+        device_id=old_device.id,
+        suggested_object_id="xai_grok",
+    )
+
+    with _setup_patches(mock_openai_client):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    from homeassistant.config_entries import ConfigEntryState
+
+    assert entry.minor_version == 4
+    assert entry.state is ConfigEntryState.LOADED
+    # Old device kept its entry_id identifier; colliding device untouched.
+    old_after = device_registry.async_get(old_device.id)
+    assert old_after is not None
+    assert (DOMAIN, entry.entry_id) in old_after.identifiers
+    collide_after = device_registry.async_get(colliding.id)
+    assert collide_after is not None
+    assert (DOMAIN, conv.subentry_id) in collide_after.identifiers
+    assert (
+        registry.async_get_entity_id("conversation", DOMAIN, conv.subentry_id)
+        is not None
+    )
+
+
 async def test_config_flow_aborts_duplicate_api_key(
     hass: HomeAssistant, mock_openai_client: MagicMock
 ) -> None:

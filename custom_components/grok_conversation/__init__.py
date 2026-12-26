@@ -1551,29 +1551,41 @@ def _migrate_conversation_entity_unique_id(
     if device is None:
         return
 
-    # HA 2026.10+ replaced add/remove_config_subentry_id with new_config_*_id.
-    update_params = inspect.signature(
-        device_registry.async_update_device
-    ).parameters
-    if "new_config_subentry_id" in update_params:
-        device_registry.async_update_device(
-            device.id,
-            new_identifiers={(DOMAIN, subentry.subentry_id)},
-            new_config_entry_id=entry.entry_id,
-            new_config_subentry_id=subentry.subentry_id,
-        )
-    else:
-        # HA 2026.7: retarget identifiers, then swap parent (None) for subentry.
-        device_registry.async_update_device(
-            device.id,
-            new_identifiers={(DOMAIN, subentry.subentry_id)},
-            add_config_entry_id=entry.entry_id,
-            add_config_subentry_id=subentry.subentry_id,
-        )
-        device_registry.async_update_device(
-            device.id,
-            remove_config_entry_id=entry.entry_id,
-            remove_config_subentry_id=None,
+    # Skip when the conversation device already owns the subentry identifier
+    # (e.g. a prior remint) or another device collides — never leave migration
+    # stuck at minor 3 with MIGRATION_ERROR.
+    try:
+        # HA 2026.10+ replaced add/remove_config_subentry_id with new_config_*_id.
+        update_params = inspect.signature(
+            device_registry.async_update_device
+        ).parameters
+        if "new_config_subentry_id" in update_params:
+            device_registry.async_update_device(
+                device.id,
+                new_identifiers={(DOMAIN, subentry.subentry_id)},
+                new_config_entry_id=entry.entry_id,
+                new_config_subentry_id=subentry.subentry_id,
+            )
+        else:
+            # HA 2026.7: retarget identifiers, then swap parent (None) for subentry.
+            device_registry.async_update_device(
+                device.id,
+                new_identifiers={(DOMAIN, subentry.subentry_id)},
+                add_config_entry_id=entry.entry_id,
+                add_config_subentry_id=subentry.subentry_id,
+            )
+            device_registry.async_update_device(
+                device.id,
+                remove_config_entry_id=entry.entry_id,
+                remove_config_subentry_id=None,
+            )
+    except dr.DeviceIdentifierCollisionError:
+        LOGGER.debug(
+            "Skipping device identifier rewrite for entry %s: "
+            "(%s, %s) already in use",
+            entry.entry_id,
+            DOMAIN,
+            subentry.subentry_id,
         )
 
 
