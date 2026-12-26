@@ -1,4 +1,4 @@
-name: HACS Validation
+name: Marketplace Validation
 
 on:
   push:
@@ -16,14 +16,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  hacs:
-    name: HACS Action
+  validate-marketplace:
+    name: Marketplace Validation
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: HACS validation
+      - name: Marketplace validation
         uses: hacs/action@main
         with:
           category: integration
