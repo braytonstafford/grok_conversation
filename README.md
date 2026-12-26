@@ -33,8 +33,21 @@ Replace Piper / speech-to-phrase with Grok cloud quality while keeping your Sate
 | **xAI STT** | Multilingual transcription (25+ languages), PCM/WAV from Assist satellites |
 | **Voice API check** | Probes the key for Voice access at setup; warns if chat-only |
 | **Interaction modes** | `tools` · `pipeline` · `chat_only` |
-| **Live Search** | Web / X / Full + citations |
+| **Live Search** | Web / X / Full + citations; in-loop tools or legacy pre-search |
 | **Services** | `ask`, `photo_analysis`, `home_briefing`, image/content generation |
+
+### Live Search strategies
+
+When Live Search is **off** (default), Assist uses Chat Completions only — no change.
+
+When Live Search is **web** / **x** / **full**:
+
+| Strategy | Behavior |
+| --- | --- |
+| **Pre-search** (default) | Legacy two-pass (#26): a Responses search call builds a brief, then the Chat Completions HA tool loop runs. Existing entries without a strategy option keep this path. |
+| **In-loop** | One Responses loop with `web_search` / `x_search` **and** HA function tools. The model chooses whether (and when) to search; server-side search runs inside xAI, HA tools execute locally. |
+
+Optional domain / X-handle / date filters apply to both strategies.
 
 ### Example: AI Task automation
 
@@ -101,6 +114,7 @@ Setup probes your key against the Voice endpoints. If chat works but TTS/STT fai
 | TTS speed | 0.7–1.5 |
 | Default STT language | Formatting language for transcripts |
 | Live Search | off / web / x / full |
+| Live Search strategy | **Pre-search** (default, backward compatible): Responses search brief → Chat Completions HA tool loop. **In-loop**: `web_search` / `x_search` server tools sit beside HA function tools in one Responses loop — the model chooses when to search |
 | Search filters (optional) | Web: allowed/excluded domains (max 5). X: allowed/excluded handles (max 20) + `from_date`/`to_date` (`YYYY-MM-DD`) |
 | STT options (optional) | Keyterms, keep filler words, VAD threshold (0=off) |
 | Interaction mode | tools / pipeline / chat_only |
@@ -210,7 +224,7 @@ CI: Hassfest + HACS validation + pytest on push/PR/nightly.
 
 ## Version
 
-**1.12.0 (unreleased)** — Recommend `grok-imagine-image-2.0` after the [Nov 2 2026 `grok-imagine-image-quality` retirement](https://docs.x.ai/developers/migration/imagine-image-quality-nov-2) (slug still accepted; redirects to 2.0 at `quality: low`). Send `prompt_cache_key` keyed to the HA `conversation_id` on Chat Completions and Responses requests; expose **Cached prompt tokens** on usage sensors. Optional Live Search filters: web `allowed_domains` / `excluded_domains`, X `allowed_x_handles` / `excluded_x_handles` + `from_date` / `to_date`. Optional STT options: `keyterms`, keep filler words, VAD threshold (xAI defaults when unset). Assist conversation streaming: `_attr_supports_streaming` + Chat Completions `stream=True` deltas via `chat_log.async_add_delta_content_stream` (including tool-call loops); AI Task and non-streaming entities keep the classic completion path.
+**1.12.0 (unreleased)** — Recommend `grok-imagine-image-2.0` after the [Nov 2 2026 `grok-imagine-image-quality` retirement](https://docs.x.ai/developers/migration/imagine-image-quality-nov-2) (slug still accepted; redirects to 2.0 at `quality: low`). Send `prompt_cache_key` keyed to the HA `conversation_id` on Chat Completions and Responses requests; expose **Cached prompt tokens** on usage sensors. Optional Live Search filters: web `allowed_domains` / `excluded_domains`, X `allowed_x_handles` / `excluded_x_handles` + `from_date` / `to_date`. Optional STT options: `keyterms`, keep filler words, VAD threshold (xAI defaults when unset). Assist conversation streaming: `_attr_supports_streaming` + Chat Completions `stream=True` deltas via `chat_log.async_add_delta_content_stream` (including tool-call loops); AI Task and non-streaming entities keep the classic completion path. Live Search **in-loop** strategy: `web_search` / `x_search` as Responses server tools beside HA function tools (model chooses); **pre-search** remains the default for backward compatibility.
 
 **1.11.2** — Advertise `ConversationEntityFeature.CONTROL` when a registered Home Assistant LLM API is selected (tools/pipeline modes) via `llm.async_get_apis` discovery (#49). Fixes Assist "This assistant cannot control your home" / `supported_features=0` caused by calling `llm.async_get_api` without `llm_context` (and without awaiting) under a broad `except`. Tool calling path unchanged.
 

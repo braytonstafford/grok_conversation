@@ -24,6 +24,10 @@ CONF_TOP_P = "top_p"
 
 # Feature options
 CONF_LIVE_SEARCH = "live_search"
+# How Live Search combines with HA tools:
+# - presearch: Responses search pass, then Chat Completions tool loop (legacy #26)
+# - inline: web_search / x_search alongside HA function tools in one Responses loop
+CONF_LIVE_SEARCH_STRATEGY = "live_search_strategy"
 CONF_SHOW_CITATIONS = "show_citations"
 CONF_SEND_USER_NAME = "send_user_name"
 CONF_LOCATION_CONTEXT = "location_context"
@@ -156,6 +160,8 @@ RECOMMENDED_REASONING_EFFORT = "none"
 RECOMMENDED_TEMPERATURE = 1.0
 RECOMMENDED_TOP_P = 1.0
 RECOMMENDED_LIVE_SEARCH = "off"
+# Missing / unknown strategy → presearch (backward compatible with #26 two-pass).
+RECOMMENDED_LIVE_SEARCH_STRATEGY = "presearch"
 RECOMMENDED_SHOW_CITATIONS = True
 RECOMMENDED_SEND_USER_NAME = True
 RECOMMENDED_LOCATION_CONTEXT = ""
@@ -234,6 +240,13 @@ LIVE_SEARCH_OPTIONS = [
     LIVE_SEARCH_WEB,
     LIVE_SEARCH_X,
     LIVE_SEARCH_FULL,
+]
+
+LIVE_SEARCH_STRATEGY_PRESEARCH = "presearch"
+LIVE_SEARCH_STRATEGY_INLINE = "inline"
+LIVE_SEARCH_STRATEGY_OPTIONS = [
+    LIVE_SEARCH_STRATEGY_PRESEARCH,
+    LIVE_SEARCH_STRATEGY_INLINE,
 ]
 
 # Interaction modes

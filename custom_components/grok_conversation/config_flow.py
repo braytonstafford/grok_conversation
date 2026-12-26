@@ -45,6 +45,7 @@ from .const import (
     CONF_IMAGE_MODEL,
     CONF_INTERACTION_MODE,
     CONF_LIVE_SEARCH,
+    CONF_LIVE_SEARCH_STRATEGY,
     CONF_LOCATION_CONTEXT,
     CONF_MAX_TOKENS,
     CONF_PROMPT,
@@ -79,6 +80,7 @@ from .const import (
     RECOMMENDED_IMAGE_GENERATION_MODEL,
     RECOMMENDED_INTERACTION_MODE,
     RECOMMENDED_LIVE_SEARCH,
+    RECOMMENDED_LIVE_SEARCH_STRATEGY,
     RECOMMENDED_MAX_TOKENS,
     RECOMMENDED_REASONING_EFFORT,
     RECOMMENDED_SEARCH_ALLOWED_DOMAINS,
@@ -145,6 +147,7 @@ RECOMMENDED_OPTIONS = {
     CONF_FALLBACK_MODEL: RECOMMENDED_FALLBACK_MODEL,
     CONF_VISION_MODEL: RECOMMENDED_VISION_MODEL,
     CONF_LIVE_SEARCH: RECOMMENDED_LIVE_SEARCH,
+    CONF_LIVE_SEARCH_STRATEGY: RECOMMENDED_LIVE_SEARCH_STRATEGY,
     CONF_SHOW_CITATIONS: RECOMMENDED_SHOW_CITATIONS,
     CONF_SEND_USER_NAME: RECOMMENDED_SEND_USER_NAME,
     CONF_INTERACTION_MODE: RECOMMENDED_INTERACTION_MODE,
@@ -614,6 +617,31 @@ def openai_config_option_schema(
         ): SelectSelector(
             SelectSelectorConfig(
                 options=live_search_opts, mode=SelectSelectorMode.DROPDOWN
+            )
+        ),
+        vol.Optional(
+            CONF_LIVE_SEARCH_STRATEGY,
+            description={
+                "suggested_value": options.get(
+                    CONF_LIVE_SEARCH_STRATEGY, RECOMMENDED_LIVE_SEARCH_STRATEGY
+                )
+            },
+            default=options.get(
+                CONF_LIVE_SEARCH_STRATEGY, RECOMMENDED_LIVE_SEARCH_STRATEGY
+            ),
+        ): SelectSelector(
+            SelectSelectorConfig(
+                options=[
+                    SelectOptionDict(
+                        value="presearch",
+                        label="Pre-search (legacy two-pass)",
+                    ),
+                    SelectOptionDict(
+                        value="inline",
+                        label="In-loop tools (model chooses web/X search)",
+                    ),
+                ],
+                mode=SelectSelectorMode.DROPDOWN,
             )
         ),
         vol.Optional(

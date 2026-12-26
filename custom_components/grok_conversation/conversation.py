@@ -20,6 +20,7 @@ from .api_helpers import (
     async_responses_completion,
     looks_like_search_query,
     looks_like_simple_query,
+    normalize_live_search_strategy,
     search_filters_from_options,
     should_use_live_search,
 )
@@ -31,6 +32,7 @@ from .const import (
     CONF_HOME_CONTEXT,
     CONF_INTERACTION_MODE,
     CONF_LIVE_SEARCH,
+    CONF_LIVE_SEARCH_STRATEGY,
     CONF_LOCATION_CONTEXT,
     CONF_MAX_TOKENS,
     CONF_PROMPT,
@@ -41,6 +43,9 @@ from .const import (
     CONF_TOP_P,
     CONF_VOICE_OPTIMIZED,
     DOMAIN,
+    LIVE_SEARCH_OFF,
+    LIVE_SEARCH_STRATEGY_INLINE,
+    LIVE_SEARCH_STRATEGY_PRESEARCH,
     LOGGER,
     MODE_CHAT_ONLY,
     MODE_PIPELINE,
@@ -51,6 +56,7 @@ from .const import (
     RECOMMENDED_HOME_CONTEXT,
     RECOMMENDED_INTERACTION_MODE,
     RECOMMENDED_LIVE_SEARCH,
+    RECOMMENDED_LIVE_SEARCH_STRATEGY,
     RECOMMENDED_MAX_TOKENS,
     RECOMMENDED_SEND_USER_NAME,
     RECOMMENDED_SHOW_CITATIONS,
@@ -500,15 +506,62 @@ class OpenAIConversationEntity(
 
         client = self.entry.runtime_data
         live_search = options.get(CONF_LIVE_SEARCH, RECOMMENDED_LIVE_SEARCH)
+        search_strategy = normalize_live_search_strategy(
+            options.get(
+                CONF_LIVE_SEARCH_STRATEGY, RECOMMENDED_LIVE_SEARCH_STRATEGY
+            )
+        )
         show_citations = options.get(CONF_SHOW_CITATIONS, RECOMMENDED_SHOW_CITATIONS)
         # Spoken Assist path: never append citation footnotes to speech (#32)
         show_citations_effective = bool(show_citations) and not bool(
             user_input.device_id
         )
+        search_filters = search_filters_from_options(options)
 
-        # Live search via Responses API. Previously this was skipped whenever HA
-        # tools were present (#26), which made Live Search a no-op for Assist users.
-        # Pipeline mode uses an inverted heuristic (#30): deny-list only.
+        # Inline strategy: web_search / x_search sit beside HA tools in one
+        # Responses loop (model chooses). Skip the legacy pre-search pass.
+        if (
+            live_search
+            and live_search != LIVE_SEARCH_OFF
+            and search_strategy == LIVE_SEARCH_STRATEGY_INLINE
+        ):
+            try:
+                await self._async_handle_chat_log(
+                    chat_log,
+                    model=model,
+                    options=dict(options),
+                    messages=list(messages),
+                    agent_id=user_input.agent_id,
+                    service="conversation",
+                    fallback_model=fallback_model,
+                    inline_live_search=live_search,
+                    show_citations=show_citations_effective,
+                    search_filters=search_filters,
+                )
+            except HomeAssistantError:
+                raise
+            except openai.OpenAIError as err:
+                raise HomeAssistantError(f"Error talking to xAI: {err}") from err
+
+            intent_response = intent.IntentResponse(language=user_input.language)
+            speech = self._pick_speech_content(chat_log)
+            if speech:
+                intent_response.async_set_speech(speech)
+            else:
+                intent_response.async_set_speech(
+                    "Sorry, I couldn't generate a response."
+                )
+            return conversation.ConversationResult(
+                response=intent_response,
+                conversation_id=chat_log.conversation_id,
+                continue_conversation=await self._resolve_continue_conversation(
+                    user_input, chat_log, speech
+                ),
+            )
+
+        # Legacy presearch (default / BC): Responses search pass, then Chat
+        # Completions tool loop. Previously skipped whenever HA tools were
+        # present (#26). Pipeline mode uses an inverted heuristic (#30).
         use_search = should_use_live_search(
             user_input.text,
             interaction_mode=mode,
@@ -516,7 +569,7 @@ class OpenAIConversationEntity(
         )
         ha_tools_available = bool(chat_log.llm_api and chat_log.llm_api.tools)
 
-        if use_search:
+        if use_search and search_strategy == LIVE_SEARCH_STRATEGY_PRESEARCH:
             # Soften overlay: score/facts first, then honor persona (#32)
             search_system = [
                 "You have live web/X search. Lead with the key fact or score, "
@@ -547,7 +600,6 @@ class OpenAIConversationEntity(
                 m for m in messages if m.get("role") != "system"
             ]
             try:
-                search_filters = search_filters_from_options(options)
                 text, p_tok, c_tok, cached_tok = await async_responses_completion(
                     client,
                     model=model,
