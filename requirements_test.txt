@@ -1,15 +1,15 @@
-# Latest CI leg: pin to HA core's current openai; manifest allows >=2.21.0,<4.
+# Latest CI leg: pin to the HA version pulled by the newest PHACC release.
+# Newest stable HA is 2026.12.3, but pytest-homeassistant-custom-component
+# last published 0.13.375 (2026-10-25) for homeassistant==2026.10.4. Forcing
+# HA 2026.12.x under that PHACC fails at import (httpx → httpx2 alias).
+# Bump PHACC + matching pins when a newer PHACC ships.
 openai==3.10.0
 voluptuous-openapi
-# Pin a recent PHACC that includes Home Assistant 2026.7+ (ai_task + subentries).
-# Requires Python >=3.14.2 (HA 2026.7+). Latest CI resolves this to HA 2026.10+.
-# The pytest workflow also runs a min-HA matrix leg via requirements_test_min.txt.
-pytest-homeassistant-custom-component>=0.13.317
-# Match HA 2026.10.x package_constraints (current PHACC resolves to 2026.10.4).
+pytest-homeassistant-custom-component==0.13.375
+# Match HA 2026.10.4 package_constraints (PHACC 0.13.375).
 # home-assistant-bluetooth only requires habluetooth>=4.0; without this pin
 # pip resolves habluetooth 10+ which dropped habluetooth.util.recover_adapter
-# (PHACC mock_bluetooth_adapters still patches that symbol). Bump with the HA
-# version PHACC pulls (2026.12.x uses 7.2.1).
+# (PHACC mock_bluetooth_adapters still patches that symbol).
 habluetooth==7.1.2
 # Component transitive requirements so CI can import platforms without
 # waiting on on-demand installs.
@@ -18,7 +18,7 @@ ha-ffmpeg==3.2.2
 # conversation
 gazetteer-matcher==1.1.0
 hassil==3.12.1
-home-assistant-intents==2026.8.28
+home-assistant-intents==2026.10.6
 # camera / media helpers used by attachment + AI Task paths
 PyTurboJPEG==1.8.3
 mutagen==1.48.1
