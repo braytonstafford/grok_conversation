@@ -18,6 +18,74 @@
     }
   },
   "config_subentries": {
+    "conversation": {
+      "initiate_flow": {
+        "user": "Add conversation agent",
+        "reconfigure": "Reconfigure conversation agent"
+      },
+      "entry_type": "Conversation",
+      "step": {
+        "init": {
+          "data": {
+            "name": "[%key:common::config_flow::data::name%]",
+            "prompt": "Instructions",
+            "chat_model": "Primary chat model",
+            "fast_model": "Fast model (auto-routing)",
+            "fallback_model": "Fallback model",
+            "vision_model": "Vision model",
+            "max_tokens": "Maximum tokens to return in response",
+            "temperature": "Temperature",
+            "top_p": "Top P",
+            "reasoning_effort": "Reasoning Effort",
+            "llm_hass_api": "[%key:common::config_flow::data::llm_hass_api%]",
+            "recommended": "Use recommended sampling settings",
+            "live_search": "Live Search (Web / X)",
+            "live_search_strategy": "Live Search strategy",
+            "search_allowed_domains": "Web search allowed domains",
+            "search_excluded_domains": "Web search excluded domains",
+            "search_allowed_x_handles": "X search allowed handles",
+            "search_excluded_x_handles": "X search excluded handles",
+            "search_from_date": "X search from date (YYYY-MM-DD)",
+            "search_to_date": "X search to date (YYYY-MM-DD)",
+            "show_citations": "Show search citations",
+            "send_user_name": "Include username in messages",
+            "location_context": "Home location context",
+            "interaction_mode": "Interaction mode",
+            "voice_optimized": "Voice-optimized replies",
+            "auto_model_routing": "Auto-route simple requests to fast model",
+            "home_context": "Inject home context (time, presence, weather)"
+          },
+          "data_description": {
+            "prompt": "Instruct how the LLM should respond. This can be a template.",
+            "reasoning_effort": "Controls reasoning effort for Grok reasoning models (provider default / low / medium / high). Provider default omits the parameter so xAI applies its own default (often high); it does not disable reasoning.",
+            "live_search": "Enable xAI server-side Web and/or X search. Works with Assist tools.",
+            "live_search_strategy": "In-loop: model chooses web_search / x_search beside HA tools in one Responses loop. Pre-search (default): legacy two-pass (search brief → Chat Completions tool loop). Existing entries without this option keep pre-search.",
+            "search_allowed_domains": "Optional. Comma/newline-separated domains (max 5). When set, web search only uses these domains. Do not combine with excluded domains.",
+            "search_excluded_domains": "Optional. Comma/newline-separated domains (max 5) to skip. Ignored when allowed domains are set.",
+            "search_allowed_x_handles": "Optional. Comma/newline-separated X handles without @ (max 20). When set, X search only uses these accounts. Do not combine with excluded handles.",
+            "search_excluded_x_handles": "Optional. Comma/newline-separated X handles without @ (max 20) to skip. Ignored when allowed handles are set.",
+            "search_from_date": "Optional X search start date (YYYY-MM-DD, UTC). Leave empty for no lower bound.",
+            "search_to_date": "Optional X search end date (YYYY-MM-DD, exclusive UTC). Leave empty for no upper bound.",
+            "interaction_mode": "tools = direct HA tool calling; pipeline = try HA Assist first; chat_only = no device control.",
+            "location_context": "e.g. Calgary, Alberta, Canada — always sent to live search for 'near me' / local queries.",
+            "fast_model": "Used when auto-routing detects a short/simple command. Default grok-4.3 (no separate fast model after the May 15 2026 retirement).",
+            "fallback_model": "Tried automatically if the primary model errors. Default grok-4.3.",
+            "chat_model": "Main conversation model. Options come from GET /v1/models (image/voice models filtered out). You can also type a model id.",
+            "vision_model": "Fallback for image services and AI Task attachments when the chat model cannot take images. An image-capable chat model always wins; this option is only used as a fallback. Default grok-4.3."
+          }
+        }
+      },
+      "error": {
+        "model_not_supported": "This model is not supported, please select a different model",
+        "model_retired": "This model has been retired by xAI. Choose a current model such as grok-4.3.",
+        "llm_api_not_found": "Could not match that LLM HASS API. Pick “Assist” / Home Assistant from the list (not a free-text value), or leave No control for chat-only.",
+        "search_date_invalid": "Enter a real calendar date as YYYY-MM-DD (for example 2026-09-28).",
+        "search_date_range_invalid": "From date must not be later than to date."
+      },
+      "abort": {
+        "entry_not_loaded": "Cannot configure while the integration is not loaded"
+      }
+    },
     "ai_task_data": {
       "initiate_flow": {
         "user": "Add AI Task",
@@ -53,32 +121,6 @@
     "step": {
       "init": {
         "data": {
-          "prompt": "Instructions",
-          "chat_model": "Primary chat model",
-          "fast_model": "Fast model (auto-routing)",
-          "fallback_model": "Fallback model",
-          "vision_model": "Vision model",
-          "max_tokens": "Maximum tokens to return in response",
-          "temperature": "Temperature",
-          "top_p": "Top P",
-          "reasoning_effort": "Reasoning Effort",
-          "llm_hass_api": "[%key:common::config_flow::data::llm_hass_api%]",
-          "recommended": "Use recommended sampling settings",
-          "live_search": "Live Search (Web / X)",
-          "live_search_strategy": "Live Search strategy",
-          "search_allowed_domains": "Web search allowed domains",
-          "search_excluded_domains": "Web search excluded domains",
-          "search_allowed_x_handles": "X search allowed handles",
-          "search_excluded_x_handles": "X search excluded handles",
-          "search_from_date": "X search from date (YYYY-MM-DD)",
-          "search_to_date": "X search to date (YYYY-MM-DD)",
-          "show_citations": "Show search citations",
-          "send_user_name": "Include username in messages",
-          "location_context": "Home location context",
-          "interaction_mode": "Interaction mode",
-          "voice_optimized": "Voice-optimized replies",
-          "auto_model_routing": "Auto-route simple requests to fast model",
-          "home_context": "Inject home context (time, presence, weather)",
           "budget_warn_usd": "Budget warning threshold (USD, 0=off)",
           "enable_tts": "Enable xAI Text-to-Speech engine",
           "enable_stt": "Enable xAI Speech-to-Text engine",
@@ -91,22 +133,6 @@
           "stt_vad_threshold": "STT VAD threshold (0=off)"
         },
         "data_description": {
-          "prompt": "Instruct how the LLM should respond. This can be a template.",
-          "reasoning_effort": "Controls reasoning effort for Grok reasoning models (provider default / low / medium / high). Provider default omits the parameter so xAI applies its own default (often high); it does not disable reasoning.",
-          "live_search": "Enable xAI server-side Web and/or X search. Works with Assist tools.",
-          "live_search_strategy": "In-loop: model chooses web_search / x_search beside HA tools in one Responses loop. Pre-search (default): legacy two-pass (search brief → Chat Completions tool loop). Existing entries without this option keep pre-search.",
-          "search_allowed_domains": "Optional. Comma/newline-separated domains (max 5). When set, web search only uses these domains. Do not combine with excluded domains.",
-          "search_excluded_domains": "Optional. Comma/newline-separated domains (max 5) to skip. Ignored when allowed domains are set.",
-          "search_allowed_x_handles": "Optional. Comma/newline-separated X handles without @ (max 20). When set, X search only uses these accounts. Do not combine with excluded handles.",
-          "search_excluded_x_handles": "Optional. Comma/newline-separated X handles without @ (max 20) to skip. Ignored when allowed handles are set.",
-          "search_from_date": "Optional X search start date (YYYY-MM-DD, UTC). Leave empty for no lower bound.",
-          "search_to_date": "Optional X search end date (YYYY-MM-DD, exclusive UTC). Leave empty for no upper bound.",
-          "interaction_mode": "tools = direct HA tool calling; pipeline = try HA Assist first; chat_only = no device control.",
-          "location_context": "e.g. Calgary, Alberta, Canada — always sent to live search for 'near me' / local queries.",
-          "fast_model": "Used when auto-routing detects a short/simple command. Default grok-4.3 (no separate fast model after the May 15 2026 retirement).",
-          "fallback_model": "Tried automatically if the primary model errors. Default grok-4.3.",
-          "chat_model": "Main conversation model. Options come from GET /v1/models (image/voice models filtered out). You can also type a model id.",
-          "vision_model": "Fallback for image services and AI Task attachments when the chat model cannot take images. An image-capable chat model always wins; this option is only used as a fallback. Default grok-4.3.",
           "budget_warn_usd": "Fires grok_conversation_budget_warning when estimated spend crosses this USD value.",
           "enable_tts": "Registers an xAI Grok TTS engine selectable under Settings → Voice assistants.",
           "enable_stt": "Registers an xAI Grok STT engine selectable under Settings → Voice assistants.",
@@ -119,13 +145,7 @@
         }
       }
     },
-    "error": {
-      "model_not_supported": "This model is not supported, please select a different model",
-      "model_retired": "This model has been retired by xAI. Choose a current model such as grok-4.3.",
-      "llm_api_not_found": "Could not match that LLM HASS API. Pick “Assist” / Home Assistant from the list (not a free-text value), or leave No control for chat-only.",
-      "search_date_invalid": "Enter a real calendar date as YYYY-MM-DD (for example 2026-09-28).",
-      "search_date_range_invalid": "From date must not be later than to date."
-    }
+    "error": {}
   },
   "services": {
     "generate_image": {

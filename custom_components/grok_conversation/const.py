@@ -144,6 +144,7 @@ def effective_model_choice(
 
 # AI Task subentry defaults (image_model used by ai_task.generate_image)
 DEFAULT_AI_TASK_NAME = "Grok AI Task"
+DEFAULT_CONVERSATION_NAME = "Grok Conversation"
 # Structured / longer AI Task replies need more headroom than Assist (600).
 RECOMMENDED_AI_TASK_MAX_TOKENS = 2500
 RECOMMENDED_AI_TASK_OPTIONS = {
@@ -152,6 +153,38 @@ RECOMMENDED_AI_TASK_OPTIONS = {
     CONF_IMAGE_MODEL: RECOMMENDED_IMAGE_GENERATION_MODEL,
     CONF_MAX_TOKENS: RECOMMENDED_AI_TASK_MAX_TOKENS,
 }
+
+# Assist / conversation subentry option keys (not TTS/STT/budget on the parent).
+CONVERSATION_OPTION_KEYS = frozenset(
+    {
+        CONF_RECOMMENDED,
+        CONF_PROMPT,
+        CONF_CHAT_MODEL,
+        CONF_FAST_MODEL,
+        CONF_FALLBACK_MODEL,
+        CONF_VISION_MODEL,
+        CONF_LIVE_SEARCH,
+        CONF_LIVE_SEARCH_STRATEGY,
+        CONF_SHOW_CITATIONS,
+        CONF_SEND_USER_NAME,
+        CONF_INTERACTION_MODE,
+        CONF_VOICE_OPTIMIZED,
+        CONF_AUTO_MODEL_ROUTING,
+        CONF_HOME_CONTEXT,
+        CONF_LOCATION_CONTEXT,
+        CONF_SEARCH_ALLOWED_DOMAINS,
+        CONF_SEARCH_EXCLUDED_DOMAINS,
+        CONF_SEARCH_ALLOWED_X_HANDLES,
+        CONF_SEARCH_EXCLUDED_X_HANDLES,
+        CONF_SEARCH_FROM_DATE,
+        CONF_SEARCH_TO_DATE,
+        CONF_MAX_TOKENS,
+        CONF_TEMPERATURE,
+        CONF_TOP_P,
+        CONF_REASONING_EFFORT,
+        "llm_hass_api",
+    }
+)
 
 RECOMMENDED_MAX_TOKENS = 600
 # "none" = provider default (parameter omitted). Matches the options UI label

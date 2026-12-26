@@ -170,15 +170,25 @@ async def test_migrate_adds_ai_task_subentry(
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
 
-    assert entry.minor_version == 3
+    assert entry.minor_version == 4
     assert any(
         s.subentry_type == "ai_task_data" for s in entry.subentries.values()
     )
-    assert dict(entry.options) == options_before
+    conv_sub = next(
+        s for s in entry.subentries.values() if s.subentry_type == "conversation"
+    )
+    # Assist keys moved onto the conversation subentry; parent keeps voice/budget.
+    assert conv_sub.data.get("chat_model") == options_before.get("chat_model")
+    assert "enable_tts" in entry.options
+    assert "chat_model" not in entry.options
+    # Entity_id preserved; unique_id now the conversation subentry id.
+    assert conv_before is not None
+    assert hass.states.get(conv_before) is not None
     assert (
-        registry.async_get_entity_id("conversation", DOMAIN, entry.entry_id)
+        registry.async_get_entity_id("conversation", DOMAIN, conv_sub.subentry_id)
         == conv_before
     )
+    assert registry.async_get_entity_id("conversation", DOMAIN, entry.entry_id) is None
 
 
 async def test_generate_data_free_text(

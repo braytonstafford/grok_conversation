@@ -7,11 +7,11 @@ from typing import Any, Literal
 import openai
 
 from homeassistant.components import conversation
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.const import CONF_LLM_HASS_API, MATCH_ALL
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import device_registry as dr, intent, llm
+from homeassistant.helpers import intent, llm
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 
@@ -78,9 +78,14 @@ async def async_setup_entry(
     config_entry: OpenAIConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Set up conversation entities."""
-    agent = OpenAIConversationEntity(config_entry)
-    async_add_entities([agent])
+    """Set up conversation entities from conversation subentries."""
+    for subentry in config_entry.subentries.values():
+        if subentry.subentry_type != "conversation":
+            continue
+        async_add_entities(
+            [OpenAIConversationEntity(config_entry, subentry)],
+            config_subentry_id=subentry.subentry_id,
+        )
 
 
 class OpenAIConversationEntity(
@@ -96,18 +101,12 @@ class OpenAIConversationEntity(
     # Attribute is ignored on cores that lack ConversationEntity.supports_streaming.
     _attr_supports_streaming = True
 
-    def __init__(self, entry: OpenAIConfigEntry) -> None:
+    def __init__(
+        self, entry: OpenAIConfigEntry, subentry: ConfigSubentry
+    ) -> None:
         """Initialize the agent."""
-        GrokBaseLLMEntity.__init__(self, entry, None)
+        GrokBaseLLMEntity.__init__(self, entry, subentry)
         self.entry = entry
-        self._attr_unique_id = entry.entry_id
-        self._attr_device_info = dr.DeviceInfo(
-            identifiers={(DOMAIN, entry.entry_id)},
-            name=entry.title,
-            manufacturer="xAI",
-            model="Grok",
-            entry_type=dr.DeviceEntryType.SERVICE,
-        )
         self._attr_supported_features = conversation.ConversationEntityFeature(0)
 
     @property
@@ -125,10 +124,9 @@ class OpenAIConversationEntity(
         )
 
     def _update_control_feature(self) -> None:
-        mode = self.entry.options.get(
-            CONF_INTERACTION_MODE, RECOMMENDED_INTERACTION_MODE
-        )
-        llm_hass_api = self.entry.options.get(CONF_LLM_HASS_API)
+        options = self._llm_options()
+        mode = options.get(CONF_INTERACTION_MODE, RECOMMENDED_INTERACTION_MODE)
+        llm_hass_api = options.get(CONF_LLM_HASS_API)
         if mode == MODE_CHAT_ONLY or not llm_hass_api:
             self._attr_supported_features = conversation.ConversationEntityFeature(0)
             return
@@ -204,7 +202,7 @@ class OpenAIConversationEntity(
         (#27). Persona/voice bits are built separately and also attached on
         the search pass (#32).
         """
-        options = self.entry.options
+        options = self._llm_options()
         parts: list[str] = []
 
         location = (options.get(CONF_LOCATION_CONTEXT) or "").strip()
@@ -253,7 +251,7 @@ class OpenAIConversationEntity(
         self, user_input: conversation.ConversationInput
     ) -> str:
         """Voice-style and user-name hints (not required for search grounding)."""
-        options = self.entry.options
+        options = self._llm_options()
         parts: list[str] = []
 
         if options.get(CONF_VOICE_OPTIMIZED, RECOMMENDED_VOICE_OPTIMIZED):
@@ -443,7 +441,7 @@ class OpenAIConversationEntity(
         chat_log: conversation.ChatLog,
     ) -> conversation.ConversationResult:
         """Inner method that handles the actual conversation logic."""
-        options = self.entry.options
+        options = self._llm_options()
         mode = options.get(CONF_INTERACTION_MODE, RECOMMENDED_INTERACTION_MODE)
 
         LOGGER.info(

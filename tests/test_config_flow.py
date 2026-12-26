@@ -34,7 +34,7 @@ from custom_components.grok_conversation.const import (
 async def test_user_flow_creates_ai_task_subentry(
     hass: HomeAssistant, mock_openai_client: MagicMock
 ) -> None:
-    """User config flow creates an entry with a default ai_task_data subentry."""
+    """User config flow creates conversation + ai_task_data subentries."""
     assert await async_setup_component(hass, "homeassistant", {})
     await hass.async_block_till_done()
 
@@ -68,9 +68,11 @@ async def test_user_flow_creates_ai_task_subentry(
 
     assert result["type"] == FlowResultType.CREATE_ENTRY
     entry = result["result"]
-    assert any(
-        s.subentry_type == "ai_task_data" for s in entry.subentries.values()
-    )
+    types = {s.subentry_type for s in entry.subentries.values()}
+    assert "conversation" in types
+    assert "ai_task_data" in types
+    assert "chat_model" not in entry.options
+    assert "enable_tts" in entry.options
 
 
 async def test_ai_task_subentry_create_and_reconfigure(

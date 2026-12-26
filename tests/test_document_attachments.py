@@ -372,10 +372,12 @@ async def test_presearch_with_attachments_skips_early_return(
     tmp_path: Path,
 ) -> None:
     """Pre-search without HA tools must not drop attachments via early return."""
-    hass.config_entries.async_update_entry(
+    from tests.conftest import update_conversation_options
+
+    update_conversation_options(
+        hass,
         mock_config_entry,
-        options={
-            **dict(mock_config_entry.options),
+        **{
             CONF_LIVE_SEARCH: "web",
             CONF_LIVE_SEARCH_STRATEGY: LIVE_SEARCH_STRATEGY_PRESEARCH,
             CONF_INTERACTION_MODE: MODE_CHAT_ONLY,

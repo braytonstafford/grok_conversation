@@ -348,10 +348,12 @@ async def test_conversation_inline_option_skips_presearch(
     """Conversation agent with strategy=inline skips the pre-search brief path."""
     from unittest.mock import patch
 
-    hass.config_entries.async_update_entry(
+    from tests.conftest import update_conversation_options
+
+    update_conversation_options(
+        hass,
         mock_config_entry,
-        options={
-            **dict(mock_config_entry.options),
+        **{
             CONF_LIVE_SEARCH: "web",
             CONF_LIVE_SEARCH_STRATEGY: LIVE_SEARCH_STRATEGY_INLINE,
             CONF_INTERACTION_MODE: MODE_CHAT_ONLY,
@@ -491,10 +493,12 @@ async def test_inline_and_presearch_filters_reach_tools(
     mock_openai_client.chat.completions.create = AsyncMock(
         side_effect=AssertionError("chat_only presearch should finish on Responses")
     )
-    hass.config_entries.async_update_entry(
+    from tests.conftest import update_conversation_options
+
+    update_conversation_options(
+        hass,
         mock_config_entry,
-        options={
-            **dict(mock_config_entry.options),
+        **{
             CONF_LIVE_SEARCH: "full",
             CONF_LIVE_SEARCH_STRATEGY: LIVE_SEARCH_STRATEGY_PRESEARCH,
             CONF_INTERACTION_MODE: MODE_CHAT_ONLY,
@@ -781,10 +785,16 @@ async def test_existing_entry_loads_through_agent_without_strategy(
         await hass.async_block_till_done()
     entry.runtime_data = mock_openai_client
 
-    assert CONF_LIVE_SEARCH_STRATEGY not in entry.options
+    conv = next(
+        s for s in entry.subentries.values() if s.subentry_type == "conversation"
+    )
+    # Migrated conversation subentry may fill recommended strategy; unset on
+    # the original parent still means presearch for any missing value.
     assert (
-        normalize_live_search_strategy(entry.options.get(CONF_LIVE_SEARCH_STRATEGY))
+        normalize_live_search_strategy(conv.data.get(CONF_LIVE_SEARCH_STRATEGY))
         == LIVE_SEARCH_STRATEGY_PRESEARCH
+        or CONF_LIVE_SEARCH_STRATEGY not in conv.data
+        and normalize_live_search_strategy(None) == LIVE_SEARCH_STRATEGY_PRESEARCH
     )
 
     mock_openai_client.responses.create = AsyncMock(

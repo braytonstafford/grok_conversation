@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import inspect
 from mimetypes import guess_file_type
 from pathlib import Path
 from types import MappingProxyType
@@ -31,7 +32,12 @@ from homeassistant.exceptions import (
     Unauthorized,
     UnknownUser,
 )
-from homeassistant.helpers import config_validation as cv, selector
+from homeassistant.helpers import (
+    config_validation as cv,
+    device_registry as dr,
+    entity_registry as er,
+    selector,
+)
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.httpx_client import get_async_client
 from homeassistant.helpers.typing import ConfigType
@@ -41,6 +47,12 @@ from .api_helpers import (
     async_responses_completion,
     extract_usage,
     search_filters_from_options,
+)
+from .config_flow import (
+    RECOMMENDED_CONVERSATION_OPTIONS,
+    api_key_unique_id,
+    extract_conversation_options,
+    extract_parent_options,
 )
 from .const import (
     CONF_CHAT_MODEL,
@@ -58,6 +70,7 @@ from .const import (
     CONF_TOP_P,
     CONF_VISION_MODEL,
     DEFAULT_AI_TASK_NAME,
+    DEFAULT_CONVERSATION_NAME,
     DOMAIN,
     IMAGE_ASPECT_RATIOS,
     IMAGE_EDIT_MAX_BYTES,
@@ -639,6 +652,71 @@ def _validate_config_entry(hass: HomeAssistant, entry_id: str) -> OpenAIConfigEn
     return entry  # type: ignore[return-value]
 
 
+def conversation_options(
+    entry: ConfigEntry,
+    *,
+    hass: HomeAssistant | None = None,
+    conversation_entity_id: str | None = None,
+    conversation_subentry_id: str | None = None,
+) -> dict[str, Any]:
+    """Assist options for services that take a parent config entry.
+
+    Resolution order:
+    1. ``conversation_subentry_id`` when it names a conversation subentry
+    2. ``conversation_entity_id`` (entity registry → that entity's
+       ``config_subentry_id``) when ``hass`` is provided
+    3. Otherwise the conversation subentry with the lexicographically lowest
+       ``subentry_id`` (stable across restarts)
+    4. Parent ``entry.options`` for pre-migration entries
+    """
+    if conversation_subentry_id:
+        sub = entry.subentries.get(conversation_subentry_id)
+        if sub is not None and sub.subentry_type == "conversation":
+            return dict(sub.data)
+
+    if conversation_entity_id and hass is not None:
+        entity = er.async_get(hass).async_get(conversation_entity_id)
+        if (
+            entity is not None
+            and entity.platform == DOMAIN
+            and entity.config_entry_id == entry.entry_id
+            and entity.config_subentry_id
+        ):
+            sub = entry.subentries.get(entity.config_subentry_id)
+            if sub is not None and sub.subentry_type == "conversation":
+                return dict(sub.data)
+
+    convs = sorted(
+        (
+            sub
+            for sub in entry.subentries.values()
+            if sub.subentry_type == "conversation"
+        ),
+        key=lambda sub: sub.subentry_id,
+    )
+    if convs:
+        return dict(convs[0].data)
+    return dict(entry.options)
+
+
+def _service_conversation_options(
+    hass: HomeAssistant, entry: ConfigEntry, call: ServiceCall
+) -> dict[str, Any]:
+    """Resolve Assist options for a service call (optional subentry/entity)."""
+    return conversation_options(
+        entry,
+        hass=hass,
+        conversation_entity_id=call.data.get("conversation_entity"),
+        conversation_subentry_id=call.data.get("conversation_subentry_id"),
+    )
+
+
+_SERVICE_CONVERSATION_SELECTORS = {
+    vol.Optional("conversation_entity"): cv.entity_id,
+    vol.Optional("conversation_subentry_id"): cv.string,
+}
+
+
 def _entry_client(entry: OpenAIConfigEntry) -> openai.AsyncClient:
     return entry.runtime_data
 
@@ -721,6 +799,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         """Send a prompt to Grok and return the response (supports images)."""
         entry = _validate_config_entry(hass, call.data["config_entry"])
         client = _entry_client(entry)
+        assist = _service_conversation_options(hass, entry, call)
 
         content: list[dict[str, Any]] = [
             {"type": "text", "text": call.data[CONF_PROMPT]}
@@ -760,33 +839,29 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             await hass.async_add_executor_job(append_files_to_content)
 
         if has_images:
-            model = resolve_service_vision_model(
-                call.data.get("model"), entry.options
-            )
+            model = resolve_service_vision_model(call.data.get("model"), assist)
         else:
-            model = call.data.get("model") or entry.options.get(
+            model = call.data.get("model") or assist.get(
                 CONF_CHAT_MODEL, RECOMMENDED_CHAT_MODEL
             )
 
         live_search = call.data.get(
-            CONF_LIVE_SEARCH, entry.options.get(CONF_LIVE_SEARCH, LIVE_SEARCH_OFF)
+            CONF_LIVE_SEARCH, assist.get(CONF_LIVE_SEARCH, LIVE_SEARCH_OFF)
         )
         show_citations = call.data.get(
             CONF_SHOW_CITATIONS,
-            entry.options.get(CONF_SHOW_CITATIONS, True),
+            assist.get(CONF_SHOW_CITATIONS, True),
         )
         max_tokens = call.data.get(
-            CONF_MAX_TOKENS, entry.options.get(CONF_MAX_TOKENS, RECOMMENDED_MAX_TOKENS)
+            CONF_MAX_TOKENS, assist.get(CONF_MAX_TOKENS, RECOMMENDED_MAX_TOKENS)
         )
         temperature = call.data.get(
             CONF_TEMPERATURE,
-            entry.options.get(CONF_TEMPERATURE, RECOMMENDED_TEMPERATURE),
+            assist.get(CONF_TEMPERATURE, RECOMMENDED_TEMPERATURE),
         )
-        top_p = call.data.get(
-            CONF_TOP_P, entry.options.get(CONF_TOP_P, RECOMMENDED_TOP_P)
-        )
+        top_p = call.data.get(CONF_TOP_P, assist.get(CONF_TOP_P, RECOMMENDED_TOP_P))
         reasoning_effort = call.data.get(
-            CONF_REASONING_EFFORT, entry.options.get(CONF_REASONING_EFFORT)
+            CONF_REASONING_EFFORT, assist.get(CONF_REASONING_EFFORT)
         )
 
         messages: list[ChatCompletionMessageParam] = [
@@ -806,7 +881,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                     live_search=live_search,
                     show_citations=bool(show_citations),
                     reasoning_effort=reasoning_effort,
-                    **search_filters_from_options(dict(entry.options)),
+                    **search_filters_from_options(assist),
                 )
             else:
                 response = await async_chat_completion(
@@ -839,24 +914,25 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         """Stateless one-shot ask with optional live search overrides."""
         entry = _validate_config_entry(hass, call.data["config_entry"])
         client = _entry_client(entry)
+        assist = _service_conversation_options(hass, entry, call)
 
         instructions = (call.data.get("instructions") or "").strip()
         input_data = (call.data.get("input_data") or "").strip()
         if not instructions or not input_data:
             raise ServiceValidationError("instructions and input_data are required")
 
-        model = call.data.get("model") or entry.options.get(
+        model = call.data.get("model") or assist.get(
             CONF_CHAT_MODEL, RECOMMENDED_CHAT_MODEL
         )
         max_tokens = call.data.get(
-            CONF_MAX_TOKENS, entry.options.get(CONF_MAX_TOKENS, RECOMMENDED_MAX_TOKENS)
+            CONF_MAX_TOKENS, assist.get(CONF_MAX_TOKENS, RECOMMENDED_MAX_TOKENS)
         )
         temperature = call.data.get(CONF_TEMPERATURE)
         top_p = call.data.get(CONF_TOP_P)
         reasoning_effort = call.data.get(CONF_REASONING_EFFORT)
         live_search = call.data.get(CONF_LIVE_SEARCH, LIVE_SEARCH_OFF)
         show_citations = call.data.get(CONF_SHOW_CITATIONS, True)
-        location = call.data.get(CONF_LOCATION_CONTEXT) or entry.options.get(
+        location = call.data.get(CONF_LOCATION_CONTEXT) or assist.get(
             CONF_LOCATION_CONTEXT, ""
         )
         if location:
@@ -876,7 +952,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                     live_search=live_search,
                     show_citations=bool(show_citations),
                     reasoning_effort=reasoning_effort,
-                    **search_filters_from_options(dict(entry.options)),
+                    **search_filters_from_options(assist),
                 )
             else:
                 response = await async_chat_completion(
@@ -917,7 +993,10 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         """Analyze one or more images with Grok vision."""
         entry = _validate_config_entry(hass, call.data["config_entry"])
         client = _entry_client(entry)
-        model = resolve_service_vision_model(call.data.get("model"), entry.options)
+        model = resolve_service_vision_model(
+            call.data.get("model"),
+            _service_conversation_options(hass, entry, call),
+        )
         prompt = call.data["prompt"]
         images = call.data.get("images") or []
         if isinstance(images, str):
@@ -1067,7 +1146,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         """Competitive advantage: summarize current home state via Grok."""
         entry = _validate_config_entry(hass, call.data["config_entry"])
         client = _entry_client(entry)
-        model = call.data.get("model") or entry.options.get(
+        assist = _service_conversation_options(hass, entry, call)
+        model = call.data.get("model") or assist.get(
             CONF_CHAT_MODEL, RECOMMENDED_CHAT_MODEL
         )
 
@@ -1107,7 +1187,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             if count >= max_entities:
                 break
 
-        location = entry.options.get(CONF_LOCATION_CONTEXT) or ""
+        location = assist.get(CONF_LOCATION_CONTEXT) or ""
         tz = str(hass.config.time_zone or "")
         focus = call.data.get("focus") or "Give a concise spoken home status briefing."
         system = (
@@ -1136,7 +1216,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                     max_tokens=call.data.get(CONF_MAX_TOKENS, 500),
                     live_search=live_search,
                     show_citations=bool(call.data.get(CONF_SHOW_CITATIONS, False)),
-                    **search_filters_from_options(dict(entry.options)),
+                    **search_filters_from_options(assist),
                 )
             else:
                 response = await async_chat_completion(
@@ -1191,6 +1271,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 vol.Optional(CONF_REASONING_EFFORT): cv.string,
                 vol.Optional(CONF_LIVE_SEARCH): cv.string,
                 vol.Optional(CONF_SHOW_CITATIONS): cv.boolean,
+                **_SERVICE_CONVERSATION_SELECTORS,
             }
         ),
         supports_response=SupportsResponse.ONLY,
@@ -1242,6 +1323,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 vol.Optional(CONF_LIVE_SEARCH, default=LIVE_SEARCH_OFF): cv.string,
                 vol.Optional(CONF_SHOW_CITATIONS, default=True): cv.boolean,
                 vol.Optional(CONF_LOCATION_CONTEXT): cv.string,
+                **_SERVICE_CONVERSATION_SELECTORS,
             }
         ),
         supports_response=SupportsResponse.ONLY,
@@ -1260,6 +1342,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 vol.Optional("max_tokens", default=800): cv.positive_int,
                 vol.Optional(CONF_TEMPERATURE): vol.Coerce(float),
                 vol.Optional(CONF_TOP_P): vol.Coerce(float),
+                **_SERVICE_CONVERSATION_SELECTORS,
             }
         ),
         supports_response=SupportsResponse.ONLY,
@@ -1276,6 +1359,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 vol.Required("images"): vol.All(cv.ensure_list, [vol.Any(cv.string, dict)]),
                 vol.Optional("model"): cv.string,
                 vol.Optional("max_tokens", default=300): cv.positive_int,
+                **_SERVICE_CONVERSATION_SELECTORS,
             }
         ),
         supports_response=SupportsResponse.ONLY,
@@ -1312,6 +1396,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 vol.Optional(CONF_MAX_TOKENS): cv.positive_int,
                 vol.Optional(CONF_LIVE_SEARCH): cv.string,
                 vol.Optional(CONF_SHOW_CITATIONS): cv.boolean,
+                **_SERVICE_CONVERSATION_SELECTORS,
             }
         ),
         supports_response=SupportsResponse.ONLY,
@@ -1401,6 +1486,109 @@ def _add_ai_task_subentry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     )
 
 
+def _add_conversation_subentry(
+    hass: HomeAssistant, entry: ConfigEntry
+) -> ConfigSubentry | None:
+    """Add conversation subentry from parent options when missing.
+
+    Returns the new subentry, or None when one already existed.
+    """
+    existing = next(
+        (
+            sub
+            for sub in entry.subentries.values()
+            if sub.subentry_type == "conversation"
+        ),
+        None,
+    )
+    if existing is not None:
+        return None
+
+    data = extract_conversation_options(entry.options)
+    subentry = ConfigSubentry(
+        data=MappingProxyType(data),
+        subentry_type="conversation",
+        title=entry.title or DEFAULT_CONVERSATION_NAME,
+        unique_id=None,
+    )
+    hass.config_entries.async_add_subentry(entry, subentry)
+    return subentry
+
+
+def _migrate_conversation_entity_unique_id(
+    hass: HomeAssistant, entry: ConfigEntry, subentry: ConfigSubentry
+) -> None:
+    """Point the conversation entity at the subentry without changing entity_id.
+
+    Also rewrites the existing service device identifiers to the subentry id
+    (core Google/OpenAI style) so area / name_by_user / labels stay with the
+    conversation agent. TTS/STT/sensors keep unique_ids keyed by
+    ``entry.entry_id`` and attach to a new parent device on next setup.
+    """
+    entity_registry = er.async_get(hass)
+    conversation_entity_id = entity_registry.async_get_entity_id(
+        "conversation", DOMAIN, entry.entry_id
+    )
+    if conversation_entity_id is not None:
+        entity_registry.async_update_entity(
+            conversation_entity_id,
+            config_entry_id=entry.entry_id,
+            config_subentry_id=subentry.subentry_id,
+            new_unique_id=subentry.subentry_id,
+        )
+
+    device_registry = dr.async_get(hass)
+    # Prefer the HA 2026.10+ lookup when present; fall back for 2026.7.
+    get_by_identifier = getattr(
+        device_registry, "async_get_device_by_identifier", None
+    )
+    if get_by_identifier is not None:
+        device = get_by_identifier((DOMAIN, entry.entry_id), entry.entry_id)
+    else:
+        device = device_registry.async_get_device(
+            identifiers={(DOMAIN, entry.entry_id)}
+        )
+    if device is None:
+        return
+
+    # Skip when the conversation device already owns the subentry identifier
+    # (e.g. a prior remint) or another device collides — never leave migration
+    # stuck at minor 3 with MIGRATION_ERROR.
+    try:
+        # HA 2026.10+ replaced add/remove_config_subentry_id with new_config_*_id.
+        update_params = inspect.signature(
+            device_registry.async_update_device
+        ).parameters
+        if "new_config_subentry_id" in update_params:
+            device_registry.async_update_device(
+                device.id,
+                new_identifiers={(DOMAIN, subentry.subentry_id)},
+                new_config_entry_id=entry.entry_id,
+                new_config_subentry_id=subentry.subentry_id,
+            )
+        else:
+            # HA 2026.7: retarget identifiers, then swap parent (None) for subentry.
+            device_registry.async_update_device(
+                device.id,
+                new_identifiers={(DOMAIN, subentry.subentry_id)},
+                add_config_entry_id=entry.entry_id,
+                add_config_subentry_id=subentry.subentry_id,
+            )
+            device_registry.async_update_device(
+                device.id,
+                remove_config_entry_id=entry.entry_id,
+                remove_config_subentry_id=None,
+            )
+    except dr.DeviceIdentifierCollisionError:
+        LOGGER.debug(
+            "Skipping device identifier rewrite for entry %s: "
+            "(%s, %s) already in use",
+            entry.entry_id,
+            DOMAIN,
+            subentry.subentry_id,
+        )
+
+
 def _migrate_retired_model_keys(data: dict[str, Any]) -> list[tuple[str, str, str]]:
     """Rewrite retired model ids in an options/subentry dict.
 
@@ -1422,7 +1610,7 @@ def _migrate_retired_model_keys(data: dict[str, Any]) -> list[tuple[str, str, st
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Migrate config entry (AI Task subentry + retired vision/fast models)."""
+    """Migrate config entry (AI Task + conversation subentries + retired models)."""
     LOGGER.debug(
         "Migrating %s from version %s.%s",
         entry.entry_id,
@@ -1469,6 +1657,53 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     subentry.subentry_type,
                 )
 
+        hass.config_entries.async_update_entry(entry, **update_kwargs)
+
+    if entry.version == 1 and entry.minor_version < 4:
+        created = _add_conversation_subentry(hass, entry)
+        # Prefer the just-created subentry; otherwise the existing one.
+        conv_sub = created or next(
+            (
+                sub
+                for sub in entry.subentries.values()
+                if sub.subentry_type == "conversation"
+            ),
+            None,
+        )
+        if conv_sub is not None:
+            data = dict(conv_sub.data)
+            changed = False
+            if created is None:
+                # Copy Assist keys still on the parent that the subentry lacks
+                # (e.g. remapped vision_model after minor 3).
+                for key, value in extract_conversation_options(entry.options).items():
+                    if key not in data:
+                        data[key] = value
+                        changed = True
+            if _migrate_retired_model_keys(data):
+                changed = True
+            if changed:
+                hass.config_entries.async_update_subentry(entry, conv_sub, data=data)
+            # Always remint the conversation unique_id while still on minor < 4,
+            # even when the subentry was created by a previous interrupted run.
+            # The helper is a no-op if no entity still uses entry.entry_id.
+            _migrate_conversation_entity_unique_id(hass, entry, conv_sub)
+
+        parent_options = extract_parent_options(entry.options)
+        update_kwargs: dict[str, Any] = {
+            "options": parent_options,
+            "minor_version": 4,
+        }
+        # Stamp a stable unique_id so new config flows can abort on duplicate keys.
+        # Skip when another entry already owns this unique_id (legacy duplicates).
+        if not entry.unique_id and CONF_API_KEY in entry.data:
+            candidate = api_key_unique_id(str(entry.data[CONF_API_KEY]))
+            conflict = any(
+                other.entry_id != entry.entry_id and other.unique_id == candidate
+                for other in hass.config_entries.async_entries(DOMAIN)
+            )
+            if not conflict:
+                update_kwargs["unique_id"] = candidate
         hass.config_entries.async_update_entry(entry, **update_kwargs)
 
     LOGGER.debug(

@@ -499,7 +499,12 @@ async def test_options_flow_legacy_entry_without_new_keys(
     hass: HomeAssistant,
     mock_openai_client: MagicMock,
 ) -> None:
-    """An entry saved before batch-1 options still loads and saves cleanly."""
+    """An entry saved before batch-1 options migrates and parent options still work."""
+    from custom_components.grok_conversation.config_flow import (
+        RECOMMENDED_PARENT_OPTIONS,
+    )
+    from custom_components.grok_conversation.voice_const import CONF_STT_VAD_THRESHOLD
+
     # Pre-1.12 options: only keys that existed before search/STT extras
     legacy = {
         CONF_RECOMMENDED: True,
@@ -522,6 +527,14 @@ async def test_options_flow_legacy_entry_without_new_keys(
             return_value=mock_openai_client,
         ),
         patch(
+            "custom_components.grok_conversation.async_validate_voice_access",
+            return_value=(True, "ok"),
+        ),
+        patch(
+            "custom_components.grok_conversation.get_async_client",
+            return_value=None,
+        ),
+        patch(
             "custom_components.grok_conversation.config_flow.async_list_chat_models",
             return_value=[RECOMMENDED_CHAT_MODEL],
         ),
@@ -530,24 +543,40 @@ async def test_options_flow_legacy_entry_without_new_keys(
             return_value=None,
         ),
     ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+        # Parent options = voice/budget (STT VAD lives here).
         result = await hass.config_entries.options.async_init(entry.entry_id)
         assert result["type"] == FlowResultType.FORM
-        # Schema must include the new optional keys even when unset on the entry
         schema_keys = {
-            getattr(k, "schema", k)
-            for k in result["data_schema"].schema
+            getattr(k, "schema", k) for k in result["data_schema"].schema
         }
-        assert CONF_SEARCH_ALLOWED_DOMAINS in schema_keys
         assert CONF_STT_VAD_THRESHOLD in schema_keys
+        assert CONF_SEARCH_ALLOWED_DOMAINS not in schema_keys
 
         result = await hass.config_entries.options.async_configure(
             result["flow_id"],
-            {**RECOMMENDED_OPTIONS, CONF_RECOMMENDED: True},
+            dict(RECOMMENDED_PARENT_OPTIONS),
         )
         await hass.async_block_till_done()
 
-    assert result["type"] == FlowResultType.CREATE_ENTRY
-    assert result["data"][CONF_CHAT_MODEL] == RECOMMENDED_CHAT_MODEL
+        # Conversation subentry holds Assist search filters.
+        conv = next(
+            s for s in entry.subentries.values() if s.subentry_type == "conversation"
+        )
+        result = await hass.config_entries.subentries.async_init(
+            (entry.entry_id, "conversation"),
+            context={"source": "reconfigure", "subentry_id": conv.subentry_id},
+        )
+        assert result["type"] == FlowResultType.FORM
+        schema_keys = {
+            getattr(k, "schema", k) for k in result["data_schema"].schema
+        }
+        assert CONF_SEARCH_ALLOWED_DOMAINS in schema_keys
+
+    assert result["type"] == FlowResultType.FORM
+    assert conv.data[CONF_CHAT_MODEL] == RECOMMENDED_CHAT_MODEL
 
 
 @pytest.mark.asyncio
@@ -573,6 +602,9 @@ async def test_options_flow_rejects_invalid_search_dates(
     error_key: str,
 ) -> None:
     """Invalid calendar dates and reversed ranges show form errors."""
+    from tests.conftest import conversation_subentry
+
+    conv = conversation_subentry(mock_config_entry)
     with (
         patch(
             "custom_components.grok_conversation.openai.AsyncOpenAI",
@@ -587,16 +619,20 @@ async def test_options_flow_rejects_invalid_search_dates(
             return_value=None,
         ),
     ):
-        result = await hass.config_entries.options.async_init(
-            mock_config_entry.entry_id
+        result = await hass.config_entries.subentries.async_init(
+            (mock_config_entry.entry_id, "conversation"),
+            context={
+                "source": "reconfigure",
+                "subentry_id": conv.subentry_id,
+            },
         )
         assert result["type"] == FlowResultType.FORM
         payload = {
-            **dict(mock_config_entry.options),
+            **dict(conv.data),
             CONF_RECOMMENDED: True,
             **user_dates,
         }
-        result = await hass.config_entries.options.async_configure(
+        result = await hass.config_entries.subentries.async_configure(
             result["flow_id"], payload
         )
 

@@ -117,25 +117,24 @@ Setup probes your key against the Voice endpoints. If chat works but TTS/STT fai
 
 ## Configuration options
 
-| Option | Notes |
-| --- | --- |
-| LLM HASS API | Assist control (not "No control") |
-| Enable xAI TTS / STT | Toggle engines (reload after change) |
-| **Chat model** | Primary model — live list from xAI API |
-| **Fast model** | Used by auto-routing for short commands |
-| **Fallback model** | Tried if the primary errors |
-| **Vision model** | Used by `photo_analysis` / `query_image` / image attachments (default `grok-4.3`) |
-| Default TTS voice | Eve, Ara, Rex, Luna, … |
-| Default TTS language | `en`, `es-ES`, `pt-BR`, … |
-| TTS speed | 0.7–1.5 |
-| Default STT language | Formatting language for transcripts |
-| Live Search | off / web / x / full |
-| Live Search strategy | **Pre-search** (default, backward compatible): Responses search brief → Chat Completions HA tool loop. **In-loop**: `web_search` / `x_search` server tools sit beside HA function tools in one Responses loop — the model chooses when to search |
-| Search filters (optional) | Web: allowed/excluded domains (max 5). X: allowed/excluded handles (max 20) + `from_date`/`to_date` (`YYYY-MM-DD`) |
-| STT options (optional) | Keyterms, keep filler words, VAD threshold (0=off) |
-| Interaction mode | tools / pipeline / chat_only |
-| AI Task subentry | Name, chat model, image model (`ai_task.generate_image`; use `grok-imagine-image-2.0` for reference edits) |
-| Usage sensors | Total / prompt / completion / **cached prompt** tokens, request count, estimated cost |
+Config entries follow the Home Assistant **subentry** model (same pattern as core OpenAI / Anthropic / Google): a **parent entry** holds the xAI API key (plus TTS/STT/budget), with addable **Conversation** and **AI Task** subentries. Parent **Configure** holds TTS/STT and budget; reconfigure each subentry for Assist or AI Task settings. Existing installs migrate automatically (config entry minor version 4) without changing conversation entity ids.
+
+The config flow **aborts** if you try to add a second parent with the same API key (legacy duplicates already in the registry are left alone and are not merged). Services that take a config entry (`generate_content`, `ask`, …) resolve Assist options from an optional `conversation_entity` / `conversation_subentry_id`, otherwise the conversation subentry with the lexicographically lowest `subentry_id`. Migration rewrites the existing service device’s identifiers to the conversation subentry (area / name / labels stay with Assist); TTS/STT/usage sensors keep unique_ids on `entry_id` and attach to a fresh parent device (so any area, name, or labels on the old shared device no longer apply to them). Downgrading below this release recreates a conversation entity keyed by `entry_id` with default Assist options.
+
+| Scope | Option | Notes |
+| --- | --- | --- |
+| Parent | Enable xAI TTS / STT | Toggle engines (reload after change) |
+| Parent | Default TTS voice / language / speed | Eve, Ara, Rex, … · `en`, `es-ES`, … · 0.7–1.5 |
+| Parent | Default STT language + optional STT options | Keyterms, keep filler words, VAD threshold (0=off) |
+| Parent | Budget warning (USD) | 0 = off |
+| Conversation subentry | LLM HASS API | Assist control (not "No control") |
+| Conversation subentry | **Chat / Fast / Fallback / Vision model** | Live list from xAI API; vision fallback default `grok-4.3` |
+| Conversation subentry | Live Search | off / web / x / full |
+| Conversation subentry | Live Search strategy | **Pre-search** (default): Responses search brief → Chat Completions HA tool loop. **In-loop**: `web_search` / `x_search` beside HA tools in one Responses loop |
+| Conversation subentry | Search filters (optional) | Web domains (max 5); X handles (max 20) + `from_date`/`to_date` |
+| Conversation subentry | Interaction mode | tools / pipeline / chat_only |
+| AI Task subentry | Name, chat model, image model | `ai_task.generate_image`; use `grok-imagine-image-2.0` for reference edits |
+| Sensors | Usage | Total / prompt / completion / **cached prompt** tokens, request count, estimated cost |
 
 ---
 
@@ -230,7 +229,7 @@ custom_components/grok_conversation/
   stt.py               # SpeechToTextEntity → /v1/stt
   voice_api.py         # HTTP client + Voice probe
   voice_const.py       # voices + languages
-  config_flow.py       # options + ai_task_data subentry
+  config_flow.py       # parent options + conversation / ai_task_data subentries
   sensor.py / usage.py
 ```
 
@@ -240,7 +239,7 @@ CI: Hassfest + HACS validation + pytest on push/PR/nightly.
 
 ## Version
 
-**1.12.0 (unreleased)** — Recommend `grok-imagine-image-2.0` after the [Nov 2 2026 `grok-imagine-image-quality` retirement](https://docs.x.ai/developers/migration/imagine-image-quality-nov-2) (slug still accepted; redirects to 2.0 at `quality: low`). Send `prompt_cache_key` keyed to the HA `conversation_id` on Chat Completions and Responses requests; expose **Cached prompt tokens** on usage sensors. Optional Live Search filters: web `allowed_domains` / `excluded_domains`, X `allowed_x_handles` / `excluded_x_handles` + `from_date` / `to_date`. Optional STT options: `keyterms`, keep filler words, VAD threshold (xAI defaults when unset). Assist conversation streaming: `_attr_supports_streaming` + Chat Completions `stream=True` deltas via `chat_log.async_add_delta_content_stream` (including tool-call loops); AI Task and non-streaming entities keep the classic completion path. Live Search **in-loop** strategy: `web_search` / `x_search` as Responses server tools beside HA function tools (model chooses); final in-loop text is painted through the Assist delta stream; iteration-cap soft-stops with the best answer so far; id-less Responses replay keeps server-side search/reasoning items. **Pre-search** remains the default for backward compatibility. PDF/document attachments on AI Task (and conversation when HA supplies attachments): upload via Files API → Responses `input_file` + `file_id` with size/type limits; uploaded file ids are deleted after the turn (`expires_after` backstop). Image attachments now enforce a 25 MB cap, reject empty files, and require image MIME after encode (behavior change vs earlier unlimited image reads). Images otherwise keep the Chat Completions `image_url` path.
+**1.12.0 (unreleased)** — **Conversation subentries** (#62): parent config entry holds the xAI API key + TTS/STT/budget, with addable/reconfigurable Conversation and AI Task subentries (core OpenAI/Anthropic/Google style). Config flow aborts on a duplicate API key; legacy same-key parents are not merged. Minor-4 migration splits flat v1 options into parent + conversation subentry without losing Assist options or conversation entity ids (unique_id moves to the subentry; recovers if a prior run created the subentry but stopped before reminting the entity). Existing device identifiers move to the conversation subentry (area/labels preserved); TTS/STT/sensors keep `entry_id` unique_ids on a new parent device (area/name/labels on the old shared device stay with Assist only). **Downgrade note:** rolling back after this migration creates a new conversation entity keyed by `entry_id` with default Assist options. Services optionally take `conversation_entity` / `conversation_subentry_id`, else the lowest `subentry_id`. Streaming, in-loop Live Search, attachments, `prompt_cache_key`, and search filters remain per conversation subentry. Recommend `grok-imagine-image-2.0` after the [Nov 2 2026 `grok-imagine-image-quality` retirement](https://docs.x.ai/developers/migration/imagine-image-quality-nov-2) (slug still accepted; redirects to 2.0 at `quality: low`). Send `prompt_cache_key` keyed to the HA `conversation_id` on Chat Completions and Responses requests; expose **Cached prompt tokens** on usage sensors. Optional Live Search filters: web `allowed_domains` / `excluded_domains`, X `allowed_x_handles` / `excluded_x_handles` + `from_date` / `to_date`. Optional STT options: `keyterms`, keep filler words, VAD threshold (xAI defaults when unset). Assist conversation streaming: `_attr_supports_streaming` + Chat Completions `stream=True` deltas via `chat_log.async_add_delta_content_stream` (including tool-call loops); AI Task and non-streaming entities keep the classic completion path. Live Search **in-loop** strategy: `web_search` / `x_search` as Responses server tools beside HA function tools (model chooses); final in-loop text is painted through the Assist delta stream; iteration-cap soft-stops with the best answer so far; id-less Responses replay keeps server-side search/reasoning items. **Pre-search** remains the default for backward compatibility. PDF/document attachments on AI Task (and conversation when HA supplies attachments): upload via Files API → Responses `input_file` + `file_id` with size/type limits; uploaded file ids are deleted after the turn (`expires_after` backstop). Image attachments now enforce a 25 MB cap, reject empty files, and require image MIME after encode (behavior change vs earlier unlimited image reads). Images otherwise keep the Chat Completions `image_url` path.
 
 **1.11.2** — Advertise `ConversationEntityFeature.CONTROL` when a registered Home Assistant LLM API is selected (tools/pipeline modes) via `llm.async_get_apis` discovery (#49). Fixes Assist "This assistant cannot control your home" / `supported_features=0` caused by calling `llm.async_get_api` without `llm_context` (and without awaiting) under a broad `except`. Tool calling path unchanged.
 

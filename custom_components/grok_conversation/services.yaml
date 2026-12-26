@@ -111,6 +111,24 @@ generate_content:
       selector:
         config_entry:
           integration: grok_conversation
+    conversation_entity:
+      name: "Conversation entity"
+      description: >
+        Optional conversation entity whose Assist options to use.
+        Overrides the default (lowest conversation subentry id).
+      required: false
+      selector:
+        entity:
+          integration: grok_conversation
+          domain: conversation
+    conversation_subentry_id:
+      name: "Conversation subentry"
+      description: >
+        Optional conversation subentry id whose Assist options to use.
+        Takes precedence over conversation_entity.
+      required: false
+      selector:
+        text:
     prompt:
       name: "Prompt"
       description: "The text prompt"
@@ -189,6 +207,24 @@ ask:
       selector:
         config_entry:
           integration: grok_conversation
+    conversation_entity:
+      name: "Conversation entity"
+      description: >
+        Optional conversation entity whose Assist options to use.
+        Overrides the default (lowest conversation subentry id).
+      required: false
+      selector:
+        entity:
+          integration: grok_conversation
+          domain: conversation
+    conversation_subentry_id:
+      name: "Conversation subentry"
+      description: >
+        Optional conversation subentry id whose Assist options to use.
+        Takes precedence over conversation_entity.
+      required: false
+      selector:
+        text:
     instructions:
       name: "Instructions"
       description: "System prompt / what the model should do"
@@ -285,6 +321,20 @@ photo_analysis:
       selector:
         config_entry:
           integration: grok_conversation
+    conversation_entity:
+      name: "Conversation entity"
+      description: "Optional conversation entity whose Assist options to use"
+      required: false
+      selector:
+        entity:
+          integration: grok_conversation
+          domain: conversation
+    conversation_subentry_id:
+      name: "Conversation subentry"
+      description: "Optional conversation subentry id (overrides conversation_entity)"
+      required: false
+      selector:
+        text:
     prompt:
       name: "Prompt"
       required: true
@@ -342,6 +392,20 @@ query_image:
       selector:
         config_entry:
           integration: grok_conversation
+    conversation_entity:
+      name: "Conversation entity"
+      description: "Optional conversation entity whose Assist options to use"
+      required: false
+      selector:
+        entity:
+          integration: grok_conversation
+          domain: conversation
+    conversation_subentry_id:
+      name: "Conversation subentry"
+      description: "Optional conversation subentry id (overrides conversation_entity)"
+      required: false
+      selector:
+        text:
     model:
       name: "Model"
       description: "Vision model override (default grok-4.3, or the Vision model option)"
@@ -402,6 +466,20 @@ home_briefing:
       selector:
         config_entry:
           integration: grok_conversation
+    conversation_entity:
+      name: "Conversation entity"
+      description: "Optional conversation entity whose Assist options to use"
+      required: false
+      selector:
+        entity:
+          integration: grok_conversation
+          domain: conversation
+    conversation_subentry_id:
+      name: "Conversation subentry"
+      description: "Optional conversation subentry id (overrides conversation_entity)"
+      required: false
+      selector:
+        text:
     focus:
       name: "Focus"
       description: "Optional focus instruction"

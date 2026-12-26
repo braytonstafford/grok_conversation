@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -10,7 +11,10 @@ from homeassistant.core import HomeAssistant
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.grok_conversation.config_flow import RECOMMENDED_OPTIONS
+from custom_components.grok_conversation.config_flow import (
+    RECOMMENDED_CONVERSATION_OPTIONS,
+    RECOMMENDED_PARENT_OPTIONS,
+)
 from custom_components.grok_conversation.const import (
     DOMAIN,
     RECOMMENDED_AI_TASK_OPTIONS,
@@ -52,26 +56,50 @@ def mock_openai_client():
     return client
 
 
+def conversation_subentry(entry: MockConfigEntry):
+    """Return the first conversation subentry on ``entry``."""
+    for sub in entry.subentries.values():
+        if sub.subentry_type == "conversation":
+            return sub
+    raise AssertionError("No conversation subentry on config entry")
+
+
+def update_conversation_options(
+    hass: HomeAssistant, entry: MockConfigEntry, **updates: Any
+) -> None:
+    """Merge updates into the conversation subentry data."""
+    sub = conversation_subentry(entry)
+    hass.config_entries.async_update_subentry(
+        entry, sub, data={**dict(sub.data), **updates}
+    )
+
+
 @pytest.fixture
 async def mock_config_entry(
     hass: HomeAssistant,
     mock_openai_client: MagicMock,
 ) -> MockConfigEntry:
-    """Create a loaded config entry with default AI Task subentry."""
+    """Create a loaded config entry with conversation + AI Task subentries."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         title="xAI Grok",
         data={CONF_API_KEY: "test-key"},
-        options=dict(RECOMMENDED_OPTIONS),
+        options=dict(RECOMMENDED_PARENT_OPTIONS),
         version=1,
-        minor_version=3,
+        minor_version=4,
         subentries_data=[
+            {
+                "subentry_type": "conversation",
+                "title": "Grok Conversation",
+                "data": dict(RECOMMENDED_CONVERSATION_OPTIONS),
+                "unique_id": None,
+            },
             {
                 "subentry_type": "ai_task_data",
                 "title": "Grok AI Task",
                 "data": dict(RECOMMENDED_AI_TASK_OPTIONS),
                 "unique_id": None,
-            }
+            },
         ],
     )
     entry.add_to_hass(hass)
