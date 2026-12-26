@@ -66,8 +66,6 @@ from .const import (
     CONF_TEMPERATURE,
     CONF_TOP_P,
     CONF_VISION_MODEL,
-    DEFAULT_INPUT_PRICE_PER_M,
-    DEFAULT_OUTPUT_PRICE_PER_M,
     DOCUMENT_MAX_BYTES,
     DOCUMENT_MAX_FILES,
     DOCUMENT_MAX_TOTAL_BYTES,
@@ -753,17 +751,24 @@ class GrokBaseLLMEntity(Entity):
         service: str,
         cached_tokens: int = 0,
         extra_cost_usd: float = 0.0,
+        input_price_per_m: float | None = None,
+        output_price_per_m: float | None = None,
     ) -> None:
         tracker = self._usage_tracker()
         if tracker:
-            await tracker.async_record(
-                model=model,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                cached_tokens=cached_tokens,
-                service=service,
-                extra_cost_usd=extra_cost_usd,
-            )
+            kwargs: dict[str, Any] = {
+                "model": model,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "cached_tokens": cached_tokens,
+                "service": service,
+                "extra_cost_usd": extra_cost_usd,
+            }
+            if input_price_per_m is not None:
+                kwargs["input_price_per_m"] = input_price_per_m
+            if output_price_per_m is not None:
+                kwargs["output_price_per_m"] = output_price_per_m
+            await tracker.async_record(**kwargs)
             budget = float(
                 self.entry.options.get(CONF_BUDGET_WARN_USD, 0) or 0
             )
@@ -1363,26 +1368,36 @@ class GrokBaseLLMEntity(Entity):
                 raise
 
             p_tok, c_tok, cached_tok = extract_usage(response)
-            # Prefer documented code-execution per-call fee; fall back to the
-            # gap between provider cost_in_usd_ticks and the token estimate.
-            tool_cost = estimate_code_interpreter_cost_usd(response)
-            provider_cost = extract_usage_cost_usd(response)
-            token_cost_est = (p_tok / 1_000_000) * DEFAULT_INPUT_PRICE_PER_M + (
-                c_tok / 1_000_000
-            ) * DEFAULT_OUTPUT_PRICE_PER_M
-            extra_cost = tool_cost
-            if provider_cost is not None and provider_cost > token_cost_est:
-                extra_cost = max(extra_cost, provider_cost - token_cost_est)
-            code_calls = extract_code_execution_call_count(response)
-            if code_calls or extract_server_side_tool_usage(response):
-                LOGGER.debug(
-                    "Responses server tools: usage=%s code_calls=%s "
-                    "tool_cost=$%.4f provider_cost=%s",
-                    extract_server_side_tool_usage(response),
-                    code_calls,
-                    tool_cost,
-                    f"${provider_cost:.4f}" if provider_cost is not None else "n/a",
-                )
+            # Code-interpreter tool fees are opt-in only. Do not adjust cost
+            # for inline Live Search / document Responses turns when CI is off
+            # (would change estimated-cost sensors for existing users).
+            extra_cost = 0.0
+            input_price: float | None = None
+            output_price: float | None = None
+            if code_interpreter:
+                provider_cost = extract_usage_cost_usd(response)
+                if provider_cost is not None:
+                    # cost_in_usd_ticks already includes tokens + tools — use
+                    # it as the whole USD amount (zero out default token prices).
+                    extra_cost = provider_cost
+                    input_price = 0.0
+                    output_price = 0.0
+                else:
+                    extra_cost = estimate_code_interpreter_cost_usd(response)
+                code_calls = extract_code_execution_call_count(response)
+                if code_calls or extract_server_side_tool_usage(response):
+                    LOGGER.debug(
+                        "code_interpreter usage=%s code_calls=%s "
+                        "extra_cost=$%.4f provider_cost=%s",
+                        extract_server_side_tool_usage(response),
+                        code_calls,
+                        extra_cost,
+                        (
+                            f"${provider_cost:.4f}"
+                            if provider_cost is not None
+                            else "n/a"
+                        ),
+                    )
             await self._record_usage(
                 model,
                 p_tok,
@@ -1390,6 +1405,8 @@ class GrokBaseLLMEntity(Entity):
                 service=service,
                 cached_tokens=cached_tok,
                 extra_cost_usd=extra_cost,
+                input_price_per_m=input_price,
+                output_price_per_m=output_price,
             )
             if response.usage:
                 chat_log.async_trace(

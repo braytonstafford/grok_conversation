@@ -57,7 +57,7 @@
             "reasoning_effort": "Controls reasoning effort for Grok reasoning models (provider default / low / medium / high). Provider default omits the parameter so xAI applies its own default (often high); it does not disable reasoning.",
             "live_search": "Enable xAI server-side Web and/or X search. Works with Assist tools.",
             "live_search_strategy": "In-loop: model chooses web_search / x_search beside HA tools in one Responses loop. Pre-search (default): legacy two-pass (search brief → Chat Completions tool loop). Existing entries without this option keep pre-search.",
-            "code_interpreter": "Opt-in xAI server-side Python sandbox (Responses API tool type code_interpreter). Runs beside HA tools and in-loop web/X search. Default off. Billed per successful call (~$5 / 1k) plus tokens.",
+            "code_interpreter": "Opt-in xAI server-side Python sandbox (Responses API tool type code_interpreter). Runs beside HA tools and in-loop web/X search. With pre-search Live Search, the search brief still runs first; CI then joins the tool loop without re-attaching search tools. Default off. Billed per successful call (~$5 / 1k) plus tokens.",
             "search_allowed_domains": "Optional. Comma/newline-separated domains (max 5). When set, web search only uses these domains. Do not combine with excluded domains.",
             "search_excluded_domains": "Optional. Comma/newline-separated domains (max 5) to skip. Ignored when allowed domains are set.",
             "search_allowed_x_handles": "Optional. Comma/newline-separated X handles without @ (max 20). When set, X search only uses these accounts. Do not combine with excluded handles.",

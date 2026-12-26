@@ -639,14 +639,19 @@ def responses_output_item_to_input(item: Any) -> dict[str, Any] | None:
         "name",
         "input",
         "output",
-        "outputs",
-        "code",
         "arguments",
         "call_id",
     ):
         val = getattr(item, attr, None)
         if val is not None:
             payload[attr] = val
+    # code / outputs are code_interpreter_call-specific; keep other server
+    # tool replay payloads unchanged for id-less turns.
+    if item_type == CODE_INTERPRETER_CALL_TYPE:
+        for attr in ("code", "outputs"):
+            val = getattr(item, attr, None)
+            if val is not None:
+                payload[attr] = val
     return payload if len(payload) > 1 else {"type": item_type}
 
 
@@ -912,13 +917,16 @@ def extract_code_execution_call_count(response: Any) -> int:
     ):
         if key in usage_map:
             return max(int(usage_map[key]), 0)
-    # Fall back to counting output items.
+    # Fall back: xAI bills successful calls only — count completed items.
     count = 0
     for item in getattr(response, "output", None) or []:
-        item_type = getattr(item, "type", None) or (
-            item.get("type") if isinstance(item, dict) else None
-        )
-        if item_type == CODE_INTERPRETER_CALL_TYPE:
+        if isinstance(item, dict):
+            item_type = item.get("type")
+            status = item.get("status")
+        else:
+            item_type = getattr(item, "type", None)
+            status = getattr(item, "status", None)
+        if item_type == CODE_INTERPRETER_CALL_TYPE and status == "completed":
             count += 1
     return count
 

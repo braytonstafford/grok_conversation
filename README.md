@@ -51,11 +51,13 @@ Optional domain / X-handle / date filters apply to both strategies.
 
 ### Code interpreter
 
-Opt-in per conversation subentry (**Configure → Code interpreter**, default off). When enabled, Assist uses the Responses API with xAI’s documented server tool `{"type":"code_interpreter"}` ([Code execution tool](https://docs.grok.com/developers/tools/code-execution)) beside HA function tools and, when Live Search is on, `web_search` / `x_search`.
+Opt-in per conversation subentry (**Configure → Code interpreter**, default off). When enabled, Assist uses the Responses API with xAI’s documented server tool `{"type":"code_interpreter"}` ([Code execution tool](https://docs.grok.com/developers/tools/code-execution)) beside HA function tools.
 
+- **In-loop** Live Search: `web_search` / `x_search` and `code_interpreter` share one Responses loop.
+- **Pre-search** Live Search: the legacy search brief still runs first; `code_interpreter` then joins the HA tool loop without re-attaching search tools.
 - Requests `include: ["code_interpreter_call.outputs"]` so stdout/stderr can be surfaced if the model returns no assistant text.
-- Successful calls are billed by xAI (~$5 / 1,000) in addition to tokens; usage sensors add that fee when `SERVER_SIDE_TOOL_CODE_EXECUTION` / `cost_in_usd_ticks` are present.
-- Chat Completions alone cannot host this tool — the integration follows the same Responses path as in-loop Live Search (#56).
+- Successful calls are billed by xAI (~$5 / 1,000) in addition to tokens; when `cost_in_usd_ticks` is present it is used as the full USD amount for that turn, otherwise the sensor adds $0.005 per successful call on top of the token estimate.
+- Chat Completions alone cannot host this tool — the integration reuses the Responses path from in-loop Live Search (#56).
 
 ### Attachments (images + documents)
 
