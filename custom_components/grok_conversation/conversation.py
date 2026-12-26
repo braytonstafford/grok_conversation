@@ -86,6 +86,9 @@ class OpenAIConversationEntity(
 
     _attr_has_entity_name = True
     _attr_name = None
+    # HA 2026.7+: stream Assist deltas via chat_log.async_add_delta_content_stream.
+    # Attribute is ignored on cores that lack ConversationEntity.supports_streaming.
+    _attr_supports_streaming = True
 
     def __init__(self, entry: OpenAIConfigEntry) -> None:
         """Initialize the agent."""

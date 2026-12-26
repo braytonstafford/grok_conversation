@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -35,7 +36,7 @@ def _completion_response(text: str = "", *, tool_calls=None, model: str | None =
     message.tool_calls = tool_calls
     choice = MagicMock()
     choice.message = message
-    choice.finish_reason = "stop"
+    choice.finish_reason = "tool_calls" if tool_calls else "stop"
     usage = MagicMock()
     usage.prompt_tokens = 11
     usage.completion_tokens = 7
@@ -54,6 +55,102 @@ def _tool_call(name: str, arguments: str, call_id: str = "call_1"):
     tc.function.name = name
     tc.function.arguments = arguments
     return tc
+
+
+def _chunk(
+    *,
+    content: str | None = None,
+    tool_calls=None,
+    finish_reason: str | None = None,
+    usage=None,
+):
+    """Build a minimal ChatCompletionChunk-like object."""
+    delta = MagicMock()
+    delta.content = content
+    delta.tool_calls = tool_calls
+    delta.role = "assistant" if content or tool_calls else None
+    choice = MagicMock()
+    choice.delta = delta
+    choice.finish_reason = finish_reason
+    choice.index = 0
+    chunk = MagicMock()
+    chunk.choices = [choice] if (content is not None or tool_calls or finish_reason) else []
+    chunk.usage = usage
+    return chunk
+
+
+def _tool_call_delta(
+    index: int,
+    *,
+    call_id: str | None = None,
+    name: str | None = None,
+    arguments: str | None = None,
+):
+    fn = MagicMock()
+    fn.name = name
+    fn.arguments = arguments
+    tc = MagicMock()
+    tc.index = index
+    tc.id = call_id
+    tc.type = "function"
+    tc.function = fn
+    return tc
+
+
+async def _completion_to_stream(response: Any):
+    """Yield streaming chunks that reconstruct a full mock completion."""
+    message = response.choices[0].message
+    text = message.content or ""
+    tool_calls = message.tool_calls
+    if text:
+        # Split into two content deltas when long enough (edge coverage).
+        mid = max(1, len(text) // 2) if len(text) > 1 else len(text)
+        yield _chunk(content=text[:mid])
+        if mid < len(text):
+            yield _chunk(content=text[mid:])
+    if tool_calls:
+        for index, tc in enumerate(tool_calls):
+            args = tc.function.arguments or ""
+            yield _chunk(
+                tool_calls=[
+                    _tool_call_delta(
+                        index,
+                        call_id=tc.id,
+                        name=tc.function.name,
+                        arguments=args[: max(1, len(args) // 2)] if args else "",
+                    )
+                ]
+            )
+            if args and len(args) > 1:
+                yield _chunk(
+                    tool_calls=[
+                        _tool_call_delta(
+                            index,
+                            arguments=args[max(1, len(args) // 2) :],
+                        )
+                    ]
+                )
+    finish = response.choices[0].finish_reason or (
+        "tool_calls" if tool_calls else "stop"
+    )
+    yield _chunk(finish_reason=finish)
+    if response.usage is not None:
+        yield _chunk(usage=response.usage)
+
+
+def _streaming_create_mock(sequence: Sequence[Any]) -> AsyncMock:
+    """Mock create() that streams when ``stream=True`` (Assist path)."""
+    items = list(sequence)
+
+    async def _create(**kwargs: Any) -> Any:
+        item = items.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        if kwargs.get("stream"):
+            return _completion_to_stream(item)
+        return item
+
+    return AsyncMock(side_effect=_create)
 
 
 class _RecordingTool(llm.Tool):
@@ -113,8 +210,8 @@ async def test_conversation_tool_loop_executes_tool(
     tool = _RecordingTool()
     entity = _conversation_entity(hass, mock_config_entry)
 
-    mock_openai_client.chat.completions.create = AsyncMock(
-        side_effect=[
+    mock_openai_client.chat.completions.create = _streaming_create_mock(
+        [
             _completion_response(
                 tool_calls=[_tool_call("test_light", '{"action":"turn_on"}')]
             ),
@@ -151,6 +248,10 @@ async def test_conversation_tool_loop_executes_tool(
         isinstance(c, conversation.AssistantContent) and c.content == "The light is on."
         for c in chat_log.content
     )
+    # Assist path must request a streaming completion.
+    assert mock_openai_client.chat.completions.create.await_args_list[0].kwargs[
+        "stream"
+    ] is True
 
 
 async def test_conversation_fallback_model_on_primary_error(
@@ -161,8 +262,8 @@ async def test_conversation_fallback_model_on_primary_error(
     """Primary OpenAIError falls through to the fallback model."""
     entity = _conversation_entity(hass, mock_config_entry)
 
-    mock_openai_client.chat.completions.create = AsyncMock(
-        side_effect=[
+    mock_openai_client.chat.completions.create = _streaming_create_mock(
+        [
             openai.APIError(
                 message="primary down",
                 request=MagicMock(),
@@ -213,8 +314,8 @@ async def test_conversation_fallback_does_not_inherit_partial_tools(
     tool = _RecordingTool()
     entity = _conversation_entity(hass, mock_config_entry)
 
-    mock_openai_client.chat.completions.create = AsyncMock(
-        side_effect=[
+    mock_openai_client.chat.completions.create = _streaming_create_mock(
+        [
             _completion_response(
                 tool_calls=[_tool_call("test_light", '{"action":"turn_on"}')]
             ),
@@ -274,8 +375,8 @@ async def test_invalid_tool_argument_json_returns_error(
     tool = _RecordingTool()
     entity = _conversation_entity(hass, mock_config_entry)
 
-    mock_openai_client.chat.completions.create = AsyncMock(
-        side_effect=[
+    mock_openai_client.chat.completions.create = _streaming_create_mock(
+        [
             _completion_response(
                 tool_calls=[_tool_call("test_light", "{not-json")]
             ),
@@ -549,8 +650,8 @@ async def test_control_feature_does_not_break_tool_calling(
 
     tool = _RecordingTool()
     entity = _conversation_entity(hass, mock_config_entry)
-    mock_openai_client.chat.completions.create = AsyncMock(
-        side_effect=[
+    mock_openai_client.chat.completions.create = _streaming_create_mock(
+        [
             _completion_response(
                 tool_calls=[_tool_call("test_light", '{"action":"turn_on"}')]
             ),

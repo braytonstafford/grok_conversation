@@ -539,8 +539,7 @@ def _should_send_reasoning_effort(model: str, reasoning_effort: str | None) -> b
 
 
 
-async def async_chat_completion(
-    client: openai.AsyncClient,
+def _chat_completion_args(
     *,
     model: str,
     messages: list[dict[str, Any]],
@@ -553,12 +552,13 @@ async def async_chat_completion(
     user: str | None = None,
     response_format: dict[str, Any] | None = None,
     prompt_cache_key: str | None = None,
-) -> Any:
-    """Call chat.completions.create with optional reasoning_effort / response_format."""
+    stream: bool = False,
+) -> dict[str, Any]:
+    """Build kwargs for ``chat.completions.create`` (stream or not)."""
     args: dict[str, Any] = {
         "model": model,
         "messages": messages,
-        "stream": False,
+        "stream": stream,
     }
     if max_tokens is not None:
         args["max_tokens"] = max_tokens
@@ -577,8 +577,89 @@ async def async_chat_completion(
         args["reasoning_effort"] = str(reasoning_effort).strip().lower()
     # Prefer explicit prompt_cache_key; fall back to user (= HA conversation_id)
     apply_prompt_cache_key(args, prompt_cache_key or user)
+    if stream:
+        # Ask for a usage object on the final chunk (OpenAI-compatible).
+        args["stream_options"] = {"include_usage": True}
+    return args
+
+
+async def async_chat_completion(
+    client: openai.AsyncClient,
+    *,
+    model: str,
+    messages: list[dict[str, Any]],
+    max_tokens: int | None = None,
+    temperature: float | None = None,
+    top_p: float | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: str | None = None,
+    reasoning_effort: str | None = None,
+    user: str | None = None,
+    response_format: dict[str, Any] | None = None,
+    prompt_cache_key: str | None = None,
+) -> Any:
+    """Call chat.completions.create with optional reasoning_effort / response_format."""
+    args = _chat_completion_args(
+        model=model,
+        messages=messages,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        top_p=top_p,
+        tools=tools,
+        tool_choice=tool_choice,
+        reasoning_effort=reasoning_effort,
+        user=user,
+        response_format=response_format,
+        prompt_cache_key=prompt_cache_key,
+        stream=False,
+    )
     LOGGER.debug(
         "chat.completions.create model=%s tools=%s response_format=%s cache_key=%s",
+        model,
+        bool(tools),
+        bool(response_format),
+        bool(prompt_cache_key or user),
+    )
+    return await client.chat.completions.create(**args)
+
+
+async def async_chat_completion_stream(
+    client: openai.AsyncClient,
+    *,
+    model: str,
+    messages: list[dict[str, Any]],
+    max_tokens: int | None = None,
+    temperature: float | None = None,
+    top_p: float | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: str | None = None,
+    reasoning_effort: str | None = None,
+    user: str | None = None,
+    response_format: dict[str, Any] | None = None,
+    prompt_cache_key: str | None = None,
+) -> Any:
+    """Call chat.completions.create with ``stream=True``.
+
+    Returns the async iterator of ``ChatCompletionChunk`` objects. Usage is
+    requested via ``stream_options.include_usage`` when the provider supports
+    it (final chunk may carry ``usage`` with no choices).
+    """
+    args = _chat_completion_args(
+        model=model,
+        messages=messages,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        top_p=top_p,
+        tools=tools,
+        tool_choice=tool_choice,
+        reasoning_effort=reasoning_effort,
+        user=user,
+        response_format=response_format,
+        prompt_cache_key=prompt_cache_key,
+        stream=True,
+    )
+    LOGGER.debug(
+        "chat.completions.create(stream) model=%s tools=%s response_format=%s cache_key=%s",
         model,
         bool(tools),
         bool(response_format),
