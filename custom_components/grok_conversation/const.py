@@ -230,6 +230,57 @@ IMAGE_EDIT_MODEL_PREFIXES = (
     "grok-imagine-image-quality",
 )
 
+# Chat / AI Task document attachments (xAI Files API → Responses input_file).
+# https://docs.x.ai/developers/model-capabilities/files/chat-with-files
+# Upload ceiling is 50 MB per file (POST /v1/files).
+DOCUMENT_ATTACHMENT_MIME_TYPES = frozenset(
+    {
+        "application/pdf",
+        "text/plain",
+        "text/markdown",
+        "text/csv",
+        "text/html",
+        "application/json",
+        "application/xml",
+        "text/xml",
+    }
+)
+DOCUMENT_ATTACHMENT_EXTENSIONS = frozenset(
+    {
+        ".pdf",
+        ".txt",
+        ".md",
+        ".markdown",
+        ".csv",
+        ".json",
+        ".xml",
+        ".html",
+        ".htm",
+        ".py",
+        ".js",
+        ".ts",
+        ".java",
+        ".c",
+        ".cpp",
+        ".h",
+        ".go",
+        ".rs",
+        ".rb",
+        ".php",
+        ".sh",
+        ".yaml",
+        ".yml",
+        ".toml",
+    }
+)
+DOCUMENT_MAX_BYTES = 50 * 1024 * 1024  # 50 MB per file (Files API)
+DOCUMENT_MAX_TOTAL_BYTES = 100 * 1024 * 1024  # 100 MB aggregate per turn
+DOCUMENT_MAX_FILES = 5
+# Auto-expire uploaded chat files so private docs do not linger indefinitely.
+DOCUMENT_UPLOAD_EXPIRES_SECONDS = 3600
+# Chat image understanding limit (xAI docs); enforced when preparing image parts.
+CHAT_IMAGE_MAX_BYTES = 25 * 1024 * 1024
+
 # Live search modes (xAI Responses API server tools)
 LIVE_SEARCH_OFF = "off"
 LIVE_SEARCH_WEB = "web"

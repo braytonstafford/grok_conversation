@@ -28,7 +28,7 @@ Replace Piper / speech-to-phrase with Grok cloud quality while keeping your Sate
 | Feature | Description |
 | --- | --- |
 | **Assist / LLM tools** | Control exposed HA entities via the standard LLM HASS API |
-| **AI Task** | `ai_task.generate_data` (structured JSON + attachments) and `ai_task.generate_image` (optional reference attachments → Imagine edits) |
+| **AI Task** | `ai_task.generate_data` (structured JSON + image/PDF/document attachments) and `ai_task.generate_image` (optional reference attachments → Imagine edits) |
 | **xAI TTS** | 25+ expressive voices (Eve, Ara, Rex, Luna, …), speed, languages |
 | **xAI STT** | Multilingual transcription (25+ languages), PCM/WAV from Assist satellites |
 | **Voice API check** | Probes the key for Voice access at setup; warns if chat-only |
@@ -49,6 +49,12 @@ When Live Search is **web** / **x** / **full**:
 
 Optional domain / X-handle / date filters apply to both strategies.
 
+### Attachments (images + documents)
+
+`ai_task.generate_data` accepts HA media attachments. **Images** stay on Chat Completions as `image_url` data URIs (≤25 MB). **Documents** (PDF, plain text, Markdown, CSV, JSON, common code/text types) upload to the xAI Files API (≤50 MB each, ≤100 MB / 5 files per turn) and attach as Responses `input_file` + `file_id` — xAI file chat is Responses-only and auto-enables document search. Unsupported types and oversize/invalid PDFs raise clear errors before the model call. Image-only turns keep the previous Chat Completions path.
+
+Assist conversation will use the same pipeline when Home Assistant supplies `UserContent.attachments` (AI Task already does).
+
 ### Example: AI Task automation
 
 ```yaml
@@ -65,6 +71,16 @@ Optional domain / X-handle / date filters apply to both strategies.
         selector:
           number:
   response_variable: result
+
+- action: ai_task.generate_data
+  data:
+    task_name: Summarize report
+    entity_id: ai_task.grok_ai_task
+    instructions: What was total revenue in this report?
+    attachments:
+      media_content_id: media-source://media_source/local/sales-report.pdf
+      media_content_type: application/pdf
+  response_variable: report
 ```
 
 ---
@@ -224,7 +240,7 @@ CI: Hassfest + HACS validation + pytest on push/PR/nightly.
 
 ## Version
 
-**1.12.0 (unreleased)** — Recommend `grok-imagine-image-2.0` after the [Nov 2 2026 `grok-imagine-image-quality` retirement](https://docs.x.ai/developers/migration/imagine-image-quality-nov-2) (slug still accepted; redirects to 2.0 at `quality: low`). Send `prompt_cache_key` keyed to the HA `conversation_id` on Chat Completions and Responses requests; expose **Cached prompt tokens** on usage sensors. Optional Live Search filters: web `allowed_domains` / `excluded_domains`, X `allowed_x_handles` / `excluded_x_handles` + `from_date` / `to_date`. Optional STT options: `keyterms`, keep filler words, VAD threshold (xAI defaults when unset). Assist conversation streaming: `_attr_supports_streaming` + Chat Completions `stream=True` deltas via `chat_log.async_add_delta_content_stream` (including tool-call loops); AI Task and non-streaming entities keep the classic completion path. Live Search **in-loop** strategy: `web_search` / `x_search` as Responses server tools beside HA function tools (model chooses); final in-loop text is painted through the Assist delta stream; iteration-cap soft-stops with the best answer so far; id-less Responses replay keeps server-side search/reasoning items. **Pre-search** remains the default for backward compatibility.
+**1.12.0 (unreleased)** — Recommend `grok-imagine-image-2.0` after the [Nov 2 2026 `grok-imagine-image-quality` retirement](https://docs.x.ai/developers/migration/imagine-image-quality-nov-2) (slug still accepted; redirects to 2.0 at `quality: low`). Send `prompt_cache_key` keyed to the HA `conversation_id` on Chat Completions and Responses requests; expose **Cached prompt tokens** on usage sensors. Optional Live Search filters: web `allowed_domains` / `excluded_domains`, X `allowed_x_handles` / `excluded_x_handles` + `from_date` / `to_date`. Optional STT options: `keyterms`, keep filler words, VAD threshold (xAI defaults when unset). Assist conversation streaming: `_attr_supports_streaming` + Chat Completions `stream=True` deltas via `chat_log.async_add_delta_content_stream` (including tool-call loops); AI Task and non-streaming entities keep the classic completion path. Live Search **in-loop** strategy: `web_search` / `x_search` as Responses server tools beside HA function tools (model chooses); final in-loop text is painted through the Assist delta stream; iteration-cap soft-stops with the best answer so far; id-less Responses replay keeps server-side search/reasoning items. **Pre-search** remains the default for backward compatibility. PDF/document attachments on AI Task (and conversation when HA supplies attachments): upload via Files API → Responses `input_file` + `file_id` with size/type limits; uploaded file ids are deleted after the turn (`expires_after` backstop). Image attachments now enforce a 25 MB cap, reject empty files, and require image MIME after encode (behavior change vs earlier unlimited image reads). Images otherwise keep the Chat Completions `image_url` path.
 
 **1.11.2** — Advertise `ConversationEntityFeature.CONTROL` when a registered Home Assistant LLM API is selected (tools/pipeline modes) via `llm.async_get_apis` discovery (#49). Fixes Assist "This assistant cannot control your home" / `supported_features=0` caused by calling `llm.async_get_api` without `llm_context` (and without awaiting) under a broad `except`. Tool calling path unchanged.
 
