@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import struct
 from typing import Any
 
@@ -202,6 +203,32 @@ async def async_tts(
         raise XAIVoiceError(f"xAI TTS network error: {err}") from err
 
 
+def _normalize_stt_keyterms(keyterms: str | list[str] | None) -> list[str]:
+    """Parse keyterm option into xAI-safe list (max 100 × 50 chars)."""
+    from .voice_const import STT_KEYTERM_MAX, STT_KEYTERM_MAX_CHARS
+
+    if keyterms is None:
+        return []
+    if isinstance(keyterms, list):
+        raw = [str(item).strip() for item in keyterms]
+    else:
+        text = str(keyterms).strip()
+        if not text:
+            return []
+        raw = [part.strip() for part in re.split(r"[\n,;]+", text) if part.strip()]
+    out: list[str] = []
+    seen: set[str] = set()
+    for term in raw:
+        clipped = term[:STT_KEYTERM_MAX_CHARS]
+        if not clipped or clipped in seen:
+            continue
+        seen.add(clipped)
+        out.append(clipped)
+        if len(out) >= STT_KEYTERM_MAX:
+            break
+    return out
+
+
 async def async_stt(
     session: ClientSession,
     api_key: str,
@@ -213,8 +240,16 @@ async def async_stt(
     channels: int = 1,
     filename: str = "audio.wav",
     content_type: str = "audio/wav",
+    keyterms: str | list[str] | None = None,
+    filler_words: bool | None = None,
+    vad_threshold: float | None = None,
 ) -> str:
-    """Transcribe audio bytes; returns transcript text."""
+    """Transcribe audio bytes; returns transcript text.
+
+    Optional ``keyterms``, ``filler_words``, and ``vad_threshold`` map to xAI
+    STT form fields. Defaults match the API (no keyterms, strip fillers, VAD
+    off) so omitted options leave request shape unchanged.
+    """
     if not audio:
         raise XAIVoiceError("Empty audio for STT")
 
@@ -228,10 +263,24 @@ async def async_stt(
     headers = {"Authorization": f"Bearer {api_key}"}
 
     form = FormData()
-    # Fields before file
+    # Fields before file (xAI ignores options sent after the file part)
     if lang:
         form.add_field("language", lang)
         form.add_field("format", "true")
+    for term in _normalize_stt_keyterms(keyterms):
+        form.add_field("keyterm", term)
+    if filler_words is True:
+        form.add_field("filler_words", "true")
+    if vad_threshold is not None:
+        try:
+            threshold = float(vad_threshold)
+        except (TypeError, ValueError):
+            threshold = 0.0
+        if threshold > 0:
+            form.add_field(
+                "vad_threshold",
+                str(max(0.0, min(1.0, threshold))),
+            )
     form.add_field(
         "file",
         audio,

@@ -32,6 +32,13 @@ CONF_VOICE_OPTIMIZED = "voice_optimized"
 CONF_AUTO_MODEL_ROUTING = "auto_model_routing"
 CONF_HOME_CONTEXT = "home_context"
 CONF_BUDGET_WARN_USD = "budget_warn_usd"
+# Optional Live Search filters (empty = unrestricted; safe defaults)
+CONF_SEARCH_ALLOWED_DOMAINS = "search_allowed_domains"
+CONF_SEARCH_EXCLUDED_DOMAINS = "search_excluded_domains"
+CONF_SEARCH_ALLOWED_X_HANDLES = "search_allowed_x_handles"
+CONF_SEARCH_EXCLUDED_X_HANDLES = "search_excluded_x_handles"
+CONF_SEARCH_FROM_DATE = "search_from_date"
+CONF_SEARCH_TO_DATE = "search_to_date"
 
 EVENT_AUTOMATION_REGISTERED = "automation_registered"
 EVENT_USAGE_UPDATED = f"{DOMAIN}_usage_updated"
@@ -157,6 +164,15 @@ RECOMMENDED_VOICE_OPTIMIZED = True
 RECOMMENDED_AUTO_MODEL_ROUTING = True
 RECOMMENDED_HOME_CONTEXT = True
 RECOMMENDED_BUDGET_WARN_USD = 0.0  # 0 = disabled
+RECOMMENDED_SEARCH_ALLOWED_DOMAINS = ""
+RECOMMENDED_SEARCH_EXCLUDED_DOMAINS = ""
+RECOMMENDED_SEARCH_ALLOWED_X_HANDLES = ""
+RECOMMENDED_SEARCH_EXCLUDED_X_HANDLES = ""
+RECOMMENDED_SEARCH_FROM_DATE = ""
+RECOMMENDED_SEARCH_TO_DATE = ""
+# Web search domain filter cap / X handle filter cap (xAI docs)
+SEARCH_DOMAIN_FILTER_MAX = 5
+SEARCH_X_HANDLE_FILTER_MAX = 20
 
 UNSUPPORTED_MODELS: list[str] = []
 

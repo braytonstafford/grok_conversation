@@ -40,6 +40,9 @@ async def async_setup_entry(
             GrokUsageSensor(
                 entry, tracker, device, "completion_tokens", "Completion tokens", "tokens"
             ),
+            GrokUsageSensor(
+                entry, tracker, device, "cached_tokens", "Cached prompt tokens", "tokens"
+            ),
             GrokUsageSensor(entry, tracker, device, "request_count", "API requests", "requests"),
             GrokUsageSensor(
                 entry,

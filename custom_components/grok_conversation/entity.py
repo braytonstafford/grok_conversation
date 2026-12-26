@@ -547,6 +547,7 @@ class GrokBaseLLMEntity(Entity):
         completion_tokens: int,
         *,
         service: str,
+        cached_tokens: int = 0,
     ) -> None:
         tracker = self._usage_tracker()
         if tracker:
@@ -554,6 +555,7 @@ class GrokBaseLLMEntity(Entity):
                 model=model,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
+                cached_tokens=cached_tokens,
                 service=service,
             )
             budget = float(
@@ -895,6 +897,7 @@ class GrokBaseLLMEntity(Entity):
                     # explicit stored Low/Medium/High is sent (#42 / #44).
                     reasoning_effort=options.get(CONF_REASONING_EFFORT),
                     user=chat_log.conversation_id,
+                    prompt_cache_key=chat_log.conversation_id,
                     response_format=use_response_format,
                 )
             except openai.OpenAIError:
@@ -902,7 +905,7 @@ class GrokBaseLLMEntity(Entity):
 
             choice = result.choices[0]
             message = choice.message
-            p_tok, c_tok = extract_usage(result)
+            p_tok, c_tok, cached_tok = extract_usage(result)
 
             if getattr(message, "tool_calls", None):
                 ha_tool_calls, parse_errors = self._openai_tool_calls_to_ha(
@@ -968,7 +971,13 @@ class GrokBaseLLMEntity(Entity):
 
                 if working_messages is not None:
                     working_messages.extend(tool_messages)
-                await self._record_usage(model, p_tok, c_tok, service=service)
+                await self._record_usage(
+                    model,
+                    p_tok,
+                    c_tok,
+                    service=service,
+                    cached_tokens=cached_tok,
+                )
                 continue
 
             raw_text = message.content or ""
@@ -996,7 +1005,13 @@ class GrokBaseLLMEntity(Entity):
                         }
                     }
                 )
-            await self._record_usage(model, p_tok, c_tok, service=service)
+            await self._record_usage(
+                model,
+                p_tok,
+                c_tok,
+                service=service,
+                cached_tokens=cached_tok,
+            )
 
             if choice.finish_reason == "length":
                 raise TokenLengthExceededError(

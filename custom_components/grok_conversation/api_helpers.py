@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import openai
 
 from .const import (
+    CONF_SEARCH_ALLOWED_DOMAINS,
+    CONF_SEARCH_ALLOWED_X_HANDLES,
+    CONF_SEARCH_EXCLUDED_DOMAINS,
+    CONF_SEARCH_EXCLUDED_X_HANDLES,
+    CONF_SEARCH_FROM_DATE,
+    CONF_SEARCH_TO_DATE,
     LIVE_SEARCH_FULL,
     LIVE_SEARCH_OFF,
     LIVE_SEARCH_WEB,
@@ -16,7 +23,12 @@ from .const import (
     RECOMMENDED_FALLBACK_MODEL,
     RECOMMENDED_FAST_MODEL,
     RETIRED_MODELS,
+    SEARCH_DOMAIN_FILTER_MAX,
+    SEARCH_X_HANDLE_FILTER_MAX,
 )
+
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_LIST_SPLIT_RE = re.compile(r"[\s,;\n]+")
 
 # Substrings that mark non-chat models returned by GET /v1/models
 _NON_CHAT_MODEL_MARKERS: tuple[str, ...] = (
@@ -122,15 +134,146 @@ async def async_list_chat_models(client: openai.AsyncClient) -> list[str]:
     return filter_chat_model_ids(list(_FALLBACK_CHAT_MODELS))
 
 
-def build_live_search_tools(live_search: str) -> list[dict[str, Any]]:
-    """Return Responses API server-side search tools for the given mode."""
+def parse_csv_list(
+    value: str | list[str] | None,
+    *,
+    max_items: int,
+    strip_at: bool = False,
+) -> list[str]:
+    """Parse a comma/newline-separated option into a capped string list."""
+    if value is None:
+        return []
+    if isinstance(value, list):
+        raw_items = [str(item).strip() for item in value]
+    else:
+        text = str(value).strip()
+        if not text:
+            return []
+        raw_items = [part.strip() for part in _LIST_SPLIT_RE.split(text)]
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        if not item:
+            continue
+        cleaned = item.lstrip("@") if strip_at else item
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        out.append(cleaned)
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def normalize_search_date(value: str | None) -> str | None:
+    """Return YYYY-MM-DD or None when unset / invalid."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if not _DATE_RE.match(text):
+        LOGGER.warning(
+            "Ignoring invalid search date %r (expected YYYY-MM-DD)", text
+        )
+        return None
+    return text
+
+
+def search_filters_from_options(options: dict[str, Any] | None) -> dict[str, Any]:
+    """Extract optional Live Search filter kwargs from entry options."""
+    opts = options or {}
+    return {
+        "allowed_domains": parse_csv_list(
+            opts.get(CONF_SEARCH_ALLOWED_DOMAINS),
+            max_items=SEARCH_DOMAIN_FILTER_MAX,
+        ),
+        "excluded_domains": parse_csv_list(
+            opts.get(CONF_SEARCH_EXCLUDED_DOMAINS),
+            max_items=SEARCH_DOMAIN_FILTER_MAX,
+        ),
+        "allowed_x_handles": parse_csv_list(
+            opts.get(CONF_SEARCH_ALLOWED_X_HANDLES),
+            max_items=SEARCH_X_HANDLE_FILTER_MAX,
+            strip_at=True,
+        ),
+        "excluded_x_handles": parse_csv_list(
+            opts.get(CONF_SEARCH_EXCLUDED_X_HANDLES),
+            max_items=SEARCH_X_HANDLE_FILTER_MAX,
+            strip_at=True,
+        ),
+        "from_date": normalize_search_date(opts.get(CONF_SEARCH_FROM_DATE)),
+        "to_date": normalize_search_date(opts.get(CONF_SEARCH_TO_DATE)),
+    }
+
+
+def build_live_search_tools(
+    live_search: str,
+    *,
+    allowed_domains: list[str] | None = None,
+    excluded_domains: list[str] | None = None,
+    allowed_x_handles: list[str] | None = None,
+    excluded_x_handles: list[str] | None = None,
+    from_date: str | None = None,
+    to_date: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return Responses API server-side search tools for the given mode.
+
+    Optional filters are omitted when empty (backward-compatible default).
+    allowed_* wins over excluded_* when both are set (xAI rejects both).
+    """
     mode = (live_search or LIVE_SEARCH_OFF).lower().strip()
     tools: list[dict[str, Any]] = []
     if mode in (LIVE_SEARCH_WEB, LIVE_SEARCH_FULL, "web search", "on", "auto"):
-        tools.append({"type": "web_search"})
+        web: dict[str, Any] = {"type": "web_search"}
+        allow = [d for d in (allowed_domains or []) if d]
+        exclude = [d for d in (excluded_domains or []) if d]
+        filters: dict[str, Any] = {}
+        if allow:
+            if exclude:
+                LOGGER.warning(
+                    "Both allowed_domains and excluded_domains set; "
+                    "using allowed_domains only"
+                )
+            filters["allowed_domains"] = allow[:SEARCH_DOMAIN_FILTER_MAX]
+        elif exclude:
+            filters["excluded_domains"] = exclude[:SEARCH_DOMAIN_FILTER_MAX]
+        if filters:
+            web["filters"] = filters
+        tools.append(web)
     if mode in (LIVE_SEARCH_X, LIVE_SEARCH_FULL, "x search", "on", "auto"):
-        tools.append({"type": "x_search"})
+        x_tool: dict[str, Any] = {"type": "x_search"}
+        allow_h = [h for h in (allowed_x_handles or []) if h]
+        exclude_h = [h for h in (excluded_x_handles or []) if h]
+        if allow_h:
+            if exclude_h:
+                LOGGER.warning(
+                    "Both allowed_x_handles and excluded_x_handles set; "
+                    "using allowed_x_handles only"
+                )
+            x_tool["allowed_x_handles"] = allow_h[:SEARCH_X_HANDLE_FILTER_MAX]
+        elif exclude_h:
+            x_tool["excluded_x_handles"] = exclude_h[:SEARCH_X_HANDLE_FILTER_MAX]
+        if from_date:
+            x_tool["from_date"] = from_date
+        if to_date:
+            x_tool["to_date"] = to_date
+        tools.append(x_tool)
     return tools
+
+
+def apply_prompt_cache_key(args: dict[str, Any], prompt_cache_key: str | None) -> None:
+    """Attach prompt_cache_key via extra_body when a conversation id is present.
+
+    xAI sticky-routes cache hits with prompt_cache_key (or x-grok-conv-id).
+    https://docs.x.ai/developers/advanced-api-usage/prompt-caching
+    """
+    key = (prompt_cache_key or "").strip()
+    if not key:
+        return
+    extra = dict(args.get("extra_body") or {})
+    extra["prompt_cache_key"] = key
+    args["extra_body"] = extra
 
 
 def format_citations(citations: Any) -> str:
@@ -226,18 +369,41 @@ def extract_responses_citations(response: Any) -> list[Any]:
     return found
 
 
-def extract_usage(response: Any) -> tuple[int, int]:
-    """Return (prompt_tokens, completion_tokens) from chat or responses result."""
+def extract_cached_tokens(response: Any) -> int:
+    """Return cached prompt tokens from chat or Responses usage, else 0.
+
+    Chat Completions: usage.prompt_tokens_details.cached_tokens
+    Responses API: usage.input_tokens_details.cached_tokens
+    """
     usage = getattr(response, "usage", None)
     if not usage:
-        return 0, 0
+        return 0
+    for details_attr in ("prompt_tokens_details", "input_tokens_details"):
+        details = getattr(usage, details_attr, None)
+        if details is None and isinstance(usage, dict):
+            details = usage.get(details_attr)
+        if details is None:
+            continue
+        cached = getattr(details, "cached_tokens", None)
+        if cached is None and isinstance(details, dict):
+            cached = details.get("cached_tokens")
+        if cached is not None:
+            return max(int(cached or 0), 0)
+    return 0
+
+
+def extract_usage(response: Any) -> tuple[int, int, int]:
+    """Return (prompt_tokens, completion_tokens, cached_tokens)."""
+    usage = getattr(response, "usage", None)
+    if not usage:
+        return 0, 0, 0
     prompt = getattr(usage, "prompt_tokens", None)
     if prompt is None:
         prompt = getattr(usage, "input_tokens", 0) or 0
     completion = getattr(usage, "completion_tokens", None)
     if completion is None:
         completion = getattr(usage, "output_tokens", 0) or 0
-    return int(prompt or 0), int(completion or 0)
+    return int(prompt or 0), int(completion or 0), extract_cached_tokens(response)
 
 
 # Families documented to accept reasoning_effort (Chat Completions) or
@@ -319,6 +485,7 @@ async def async_chat_completion(
     reasoning_effort: str | None = None,
     user: str | None = None,
     response_format: dict[str, Any] | None = None,
+    prompt_cache_key: str | None = None,
 ) -> Any:
     """Call chat.completions.create with optional reasoning_effort / response_format."""
     args: dict[str, Any] = {
@@ -341,11 +508,14 @@ async def async_chat_completion(
         args["response_format"] = response_format
     if _should_send_reasoning_effort(model, reasoning_effort):
         args["reasoning_effort"] = str(reasoning_effort).strip().lower()
+    # Prefer explicit prompt_cache_key; fall back to user (= HA conversation_id)
+    apply_prompt_cache_key(args, prompt_cache_key or user)
     LOGGER.debug(
-        "chat.completions.create model=%s tools=%s response_format=%s",
+        "chat.completions.create model=%s tools=%s response_format=%s cache_key=%s",
         model,
         bool(tools),
         bool(response_format),
+        bool(prompt_cache_key or user),
     )
     return await client.chat.completions.create(**args)
 
@@ -362,9 +532,27 @@ async def async_responses_completion(
     live_search: str = LIVE_SEARCH_OFF,
     show_citations: bool = True,
     reasoning_effort: str | None = None,
-) -> tuple[str, int, int]:
-    """Call Responses API (supports xAI live web/X search). Returns text, prompt_tok, completion_tok."""
-    tools = build_live_search_tools(live_search)
+    prompt_cache_key: str | None = None,
+    allowed_domains: list[str] | None = None,
+    excluded_domains: list[str] | None = None,
+    allowed_x_handles: list[str] | None = None,
+    excluded_x_handles: list[str] | None = None,
+    from_date: str | None = None,
+    to_date: str | None = None,
+) -> tuple[str, int, int, int]:
+    """Call Responses API (live web/X search).
+
+    Returns ``(text, prompt_tokens, completion_tokens, cached_tokens)``.
+    """
+    tools = build_live_search_tools(
+        live_search,
+        allowed_domains=allowed_domains,
+        excluded_domains=excluded_domains,
+        allowed_x_handles=allowed_x_handles,
+        excluded_x_handles=excluded_x_handles,
+        from_date=from_date,
+        to_date=to_date,
+    )
     # Convert chat-style messages to Responses `input`
     input_items: list[dict[str, Any]] = []
     sys_parts: list[str] = []
@@ -404,12 +592,14 @@ async def async_responses_completion(
         args["reasoning"] = {
             "effort": str(reasoning_effort).strip().lower(),
         }
+    apply_prompt_cache_key(args, prompt_cache_key)
 
     LOGGER.debug(
-        "responses.create model=%s live_search=%s tools=%s",
+        "responses.create model=%s live_search=%s tools=%s cache_key=%s",
         model,
         live_search,
         [t.get("type") for t in tools],
+        bool(prompt_cache_key),
     )
     try:
         response = await client.responses.create(**args)
@@ -420,8 +610,8 @@ async def async_responses_completion(
     text = extract_responses_text(response)
     if show_citations:
         text = text + format_citations(extract_responses_citations(response))
-    p_tok, c_tok = extract_usage(response)
-    return text, p_tok, c_tok
+    p_tok, c_tok, cached_tok = extract_usage(response)
+    return text, p_tok, c_tok, cached_tok
 
 
 # Also expand search heuristics for "near me" / local business
