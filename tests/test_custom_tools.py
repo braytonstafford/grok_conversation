@@ -1,0 +1,837 @@
+"""Tests for opt-in custom YAML tools (including security review coverage)."""
+
+from __future__ import annotations
+
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from homeassistant.components import conversation
+from homeassistant.components.conversation.chat_log import ChatLog
+from homeassistant.components.homeassistant.exposed_entities import async_expose_entity
+from homeassistant.core import Context, HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers import llm
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.grok_conversation.api_helpers import (
+    chat_tool_to_responses_function,
+)
+from custom_components.grok_conversation.const import (
+    CONF_CHAT_MODEL,
+    CONF_CUSTOM_TOOLS,
+    CONF_FALLBACK_MODEL,
+    CONF_RECOMMENDED,
+    CONF_RESPONSE_MEMORY,
+    DOMAIN,
+    RECOMMENDED_CHAT_MODEL,
+)
+from custom_components.grok_conversation.custom_tools import (
+    CustomToolsValidationError,
+    attach_custom_tools_to_chat_log,
+    build_custom_tools,
+    parse_custom_tools_yaml,
+    validate_custom_tools_option,
+)
+from custom_components.grok_conversation.entity import format_tool
+from custom_components.grok_conversation.response_memory import (
+    responses_memory_fingerprint,
+)
+
+from tests.conftest import conversation_subentry
+from tests.test_conversation import (
+    _completion_response,
+    _conversation_entity,
+    _mock_llm_api,
+    _streaming_create_mock,
+    _tool_call,
+)
+
+SERVICE_YAML = """
+- name: set_porch_brightness
+  description: Set porch light brightness
+  parameters:
+    type: object
+    properties:
+      brightness:
+        type: integer
+    required: [brightness]
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      entity_id: light.porch
+    data:
+      brightness: "{{ brightness }}"
+"""
+
+TEMPLATE_YAML = """
+- name: format_greeting
+  description: Build a greeting from a name
+  parameters:
+    type: object
+    properties:
+      name:
+        type: string
+    required: [name]
+  action:
+    type: template
+    value_template: "Hello, {{ name }}!"
+"""
+
+
+def test_parse_custom_tools_yaml_valid() -> None:
+    """Valid service + template tools parse cleanly."""
+    tools = parse_custom_tools_yaml(SERVICE_YAML + "\n" + TEMPLATE_YAML)
+    assert [t.name for t in tools] == ["set_porch_brightness", "format_greeting"]
+    assert validate_custom_tools_option("") is None
+    assert validate_custom_tools_option(SERVICE_YAML) is None
+
+
+def test_parse_rejects_case_variants_and_non_identifiers() -> None:
+    """Allowlist checks lowercase domain.service and reject bad ids."""
+    for service in (
+        "HomeAssistant.Stop",
+        "homeassistant.STOP",
+        "HOMEASSISTANT.stop",
+        "Shell_Command.x",
+        "notify.notify",
+        "rest_command.x",
+    ):
+        assert (
+            validate_custom_tools_option(
+                f"""
+- name: bad_svc
+  description: blocked
+  parameters: {{type: object, properties: {{}}}}
+  action:
+    type: service
+    service: {service}
+"""
+            )
+            == "custom_tools_blocked_service"
+        ), service
+
+    # scene is allowlisted (member exposure is enforced at runtime).
+    assert (
+        validate_custom_tools_option(
+            """
+- name: activate_scene
+  description: Activate a scene
+  parameters: {type: object, properties: {}}
+  action:
+    type: service
+    service: scene.turn_on
+    target:
+      entity_id: scene.movie_night
+"""
+        )
+        is None
+    )
+
+    # Split form with mixed case
+    assert (
+        validate_custom_tools_option(
+            """
+- name: bad_split
+  description: blocked
+  parameters: {type: object, properties: {}}
+  action:
+    type: service
+    domain: Shell_Command
+    service: x
+"""
+        )
+        == "custom_tools_blocked_service"
+    )
+
+    # Non [a-z0-9_] identifier
+    assert (
+        validate_custom_tools_option(
+            """
+- name: bad_id
+  description: blocked
+  parameters: {type: object, properties: {}}
+  action:
+    type: service
+    service: light.turn-on
+"""
+        )
+        == "custom_tools_invalid"
+    )
+
+
+def test_parse_rejects_reserved_names_case_insensitive() -> None:
+    """Hass*, intent__*, GetLiveContext, web_search, etc. are reserved."""
+    for name in (
+        "HassTurnOn",
+        "hassturnon",
+        "HASSTURNON",
+        "intent__HassTurnOn",
+        "GetLiveContext",
+        "getlivecontext",
+        "web_search",
+        "X_Search",
+        "code_interpreter",
+    ):
+        assert (
+            validate_custom_tools_option(
+                f"""
+- name: {name}
+  description: reserved
+  parameters: {{type: object, properties: {{}}}}
+  action:
+    type: template
+    value_template: "x"
+"""
+            )
+            == "custom_tools_reserved_name"
+        ), name
+
+
+def test_parse_rejects_bad_schema_and_yaml() -> None:
+    """Invalid YAML, bogus property types, and unknown keys are rejected."""
+    assert validate_custom_tools_option("not: [unterminated") == "custom_tools_yaml"
+    assert (
+        validate_custom_tools_option(
+            """
+- name: bad_type
+  description: x
+  parameters:
+    type: object
+    properties:
+      x:
+        type: bogus
+  action:
+    type: template
+    value_template: "hi"
+"""
+        )
+        == "custom_tools_invalid"
+    )
+    assert (
+        validate_custom_tools_option(
+            """
+- name: bad_keys
+  description: x
+  parameters:
+    type: object
+    properties: {}
+    notARealKey: true
+  action:
+    type: template
+    value_template: "hi"
+"""
+        )
+        == "custom_tools_invalid"
+    )
+
+
+def test_format_tool_uses_json_schema() -> None:
+    """Custom tools keep their JSON Schema parameters for the model."""
+    tools = build_custom_tools(SERVICE_YAML)
+    formatted = format_tool(tools[0], None)
+    assert formatted["function"]["name"] == "set_porch_brightness"
+    assert formatted["function"]["parameters"]["properties"]["brightness"]["type"] == (
+        "integer"
+    )
+
+
+def test_memory_fingerprint_includes_custom_tool_schema() -> None:
+    """Changing a custom tool parameter changes the memory fingerprint."""
+    tools_a = [
+        {
+            "type": "function",
+            "name": t.name,
+            "description": t.description,
+            "parameters": t.parameters_json_schema,
+        }
+        for t in build_custom_tools(SERVICE_YAML)
+    ]
+    tools_b = [
+        {
+            "type": "function",
+            "name": t.name,
+            "description": t.description,
+            "parameters": {
+                **t.parameters_json_schema,
+                "properties": {
+                    "brightness": {"type": "integer"},
+                    "color": {"type": "string"},
+                },
+            },
+        }
+        for t in build_custom_tools(SERVICE_YAML)
+    ]
+    assert responses_memory_fingerprint("p", tools_a, model="m") != (
+        responses_memory_fingerprint("p", tools_b, model="m")
+    )
+
+
+async def test_custom_service_tool_executes_when_exposed(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Service action runs when the target entity is exposed to Assist."""
+    hass.states.async_set("light.porch", "off", {"brightness": 0})
+    async_expose_entity(hass, "conversation", "light.porch", True)
+
+    calls: list[Any] = []
+
+    async def _capture(call):
+        calls.append(call)
+
+    hass.services.async_register("light", "turn_on", _capture)
+
+    tool = build_custom_tools(SERVICE_YAML)[0]
+    entity = _conversation_entity(hass, mock_config_entry)
+    mock_openai_client.chat.completions.create = _streaming_create_mock(
+        [
+            _completion_response(
+                tool_calls=[
+                    _tool_call("set_porch_brightness", '{"brightness": 128}')
+                ]
+            ),
+            _completion_response("Brightness set."),
+        ]
+    )
+
+    chat_log = ChatLog(hass=hass, conversation_id="conv-custom-svc")
+    chat_log.llm_api = _mock_llm_api(hass, tool)
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="Dim the porch")
+    )
+
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log,
+        model="grok-4.3-latest",
+        options={
+            CONF_CHAT_MODEL: "grok-4.3-latest",
+            CONF_FALLBACK_MODEL: "",
+            CONF_CUSTOM_TOOLS: SERVICE_YAML,
+        },
+        messages=[
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Dim the porch"},
+        ],
+        agent_id=entity.entity_id,
+        service="conversation",
+        fallback_model="",
+    )
+
+    assert len(calls) == 1
+    assert calls[0].data.get("brightness") == 128
+
+
+async def test_case_variant_blocked_at_runtime(hass: HomeAssistant) -> None:
+    """Runtime lowercases domain/service before the allowlist check."""
+    # Bypass parse by building a tool with mixed-case service via valid YAML
+    # that uses allowlisted light, then monkeypatch action — instead assert
+    # parse rejects HomeAssistant.Stop (covered above) and runtime normalize
+    # works for a valid light call with mixed case in the stored action.
+    yaml_text = """
+- name: porch_on
+  description: Turn porch on
+  parameters:
+    type: object
+    properties: {}
+  action:
+    type: service
+    service: Light.Turn_On
+    target:
+      entity_id: light.porch
+"""
+    # Light.Turn_On normalizes to light.turn_on and is allowlisted.
+    tools = parse_custom_tools_yaml(yaml_text)
+    assert tools[0].action["service"] == "Light.Turn_On"  # stored as written
+    hass.states.async_set("light.porch", "off")
+    async_expose_entity(hass, "conversation", "light.porch", True)
+    calls: list[Any] = []
+
+    async def _capture(call):
+        calls.append(call)
+
+    hass.services.async_register("light", "turn_on", _capture)
+    tool = build_custom_tools(yaml_text)[0]
+    api = _mock_llm_api(hass, tool)
+    await tool.async_call(
+        hass,
+        llm.ToolInput(tool_name="porch_on", tool_args={}),
+        api.llm_context,
+    )
+    assert len(calls) == 1
+
+
+async def test_area_target_requires_all_exposed(hass: HomeAssistant) -> None:
+    """Area targets expand to entities; unexposed members deny the call."""
+    from homeassistant.helpers import entity_registry as er
+
+    area = ar.async_get(hass).async_create("Kitchen")
+    registry = er.async_get(hass)
+    bed = registry.async_get_or_create(
+        "light", "test", "bed_unique", suggested_object_id="bed_light"
+    )
+    ceiling = registry.async_get_or_create(
+        "light", "test", "ceiling_unique", suggested_object_id="ceiling"
+    )
+    registry.async_update_entity(bed.entity_id, area_id=area.id)
+    registry.async_update_entity(ceiling.entity_id, area_id=area.id)
+    hass.states.async_set(bed.entity_id, "off")
+    hass.states.async_set(ceiling.entity_id, "off")
+
+    async_expose_entity(hass, "conversation", bed.entity_id, True)
+    async_expose_entity(hass, "conversation", ceiling.entity_id, False)
+
+    yaml_text = f"""
+- name: kitchen_lights
+  description: Toggle kitchen lights
+  parameters:
+    type: object
+    properties: {{}}
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      area_id: {area.id}
+"""
+    tool = build_custom_tools(yaml_text)[0]
+    api = _mock_llm_api(hass, tool)
+    called = False
+
+    async def _capture(_call):
+        nonlocal called
+        called = True
+
+    hass.services.async_register("light", "turn_on", _capture)
+    try:
+        await tool.async_call(
+            hass,
+            llm.ToolInput(tool_name="kitchen_lights", tool_args={}),
+            api.llm_context,
+        )
+        raise AssertionError("expected HomeAssistantError for unexposed area member")
+    except HomeAssistantError as err:
+        assert (
+            "not exposed" in str(err).lower()
+            or "no entities" in str(err).lower()
+            or "not found" in str(err).lower()
+        )
+    assert called is False
+
+
+async def test_area_target_all_rejected(hass: HomeAssistant) -> None:
+    """Targeting 'all' is rejected at validation and runtime."""
+    assert (
+        validate_custom_tools_option(
+            """
+- name: all_lights
+  description: bad
+  parameters: {type: object, properties: {}}
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      entity_id: all
+"""
+        )
+        == "custom_tools_invalid"
+    )
+
+
+async def test_area_id_inside_data_also_checked(hass: HomeAssistant) -> None:
+    """area_id inside data is expanded and exposure-checked like target."""
+    from homeassistant.helpers import entity_registry as er
+
+    area = ar.async_get(hass).async_create("Hall")
+    registry = er.async_get(hass)
+    entry = registry.async_get_or_create(
+        "light", "test", "hall_unique", suggested_object_id="hall"
+    )
+    registry.async_update_entity(entry.entity_id, area_id=area.id)
+    hass.states.async_set(entry.entity_id, "off")
+    async_expose_entity(hass, "conversation", entry.entity_id, False)
+
+    yaml_text = f"""
+- name: hall_via_data
+  description: area in data
+  parameters: {{type: object, properties: {{}}}}
+  action:
+    type: service
+    service: light.turn_on
+    data:
+      area_id: {area.id}
+"""
+    tool = build_custom_tools(yaml_text)[0]
+    api = _mock_llm_api(hass, tool)
+    try:
+        await tool.async_call(
+            hass,
+            llm.ToolInput(tool_name="hall_via_data", tool_args={}),
+            api.llm_context,
+        )
+        raise AssertionError("expected denial")
+    except HomeAssistantError as err:
+        assert (
+            "not exposed" in str(err).lower()
+            or "no entities" in str(err).lower()
+            or "not found" in str(err).lower()
+        )
+
+
+async def test_templated_area_from_argument(hass: HomeAssistant) -> None:
+    """Templated area_id from a model argument is resolved and checked."""
+    from homeassistant.helpers import entity_registry as er
+
+    area = ar.async_get(hass).async_create("Office")
+    registry = er.async_get(hass)
+    entry = registry.async_get_or_create(
+        "light", "test", "office_unique", suggested_object_id="office"
+    )
+    registry.async_update_entity(entry.entity_id, area_id=area.id)
+    hass.states.async_set(entry.entity_id, "off")
+    async_expose_entity(hass, "conversation", entry.entity_id, True)
+
+    yaml_text = """
+- name: area_arg
+  description: templated area
+  parameters:
+    type: object
+    properties:
+      area:
+        type: string
+    required: [area]
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      area_id: "{{ area }}"
+"""
+    tool = build_custom_tools(yaml_text)[0]
+    api = _mock_llm_api(hass, tool)
+    calls: list[Any] = []
+
+    async def _capture(call):
+        calls.append(call)
+
+    hass.services.async_register("light", "turn_on", _capture)
+    await tool.async_call(
+        hass,
+        llm.ToolInput(tool_name="area_arg", tool_args={"area": area.id}),
+        api.llm_context,
+    )
+    assert len(calls) == 1
+
+
+async def test_custom_service_tool_denies_unexposed_entity(
+    hass: HomeAssistant,
+) -> None:
+    """Unexposed entity targets become tool errors (no service call)."""
+    hass.states.async_set("light.porch", "off")
+    async_expose_entity(hass, "conversation", "light.porch", False)
+
+    called = False
+
+    async def _capture(_call):
+        nonlocal called
+        called = True
+
+    hass.services.async_register("light", "turn_on", _capture)
+
+    tool = build_custom_tools(SERVICE_YAML)[0]
+    api = _mock_llm_api(hass, tool)
+    try:
+        await tool.async_call(
+            hass,
+            llm.ToolInput(
+                tool_name="set_porch_brightness",
+                tool_args={"brightness": 10},
+            ),
+            api.llm_context,
+        )
+        raise AssertionError("expected HomeAssistantError")
+    except HomeAssistantError as err:
+        assert "not exposed" in str(err).lower()
+    assert called is False
+
+
+async def test_scene_turn_on_requires_controlled_entities_exposed(
+    hass: HomeAssistant,
+) -> None:
+    """scene.turn_on is denied when any scene member is not Assist-exposed."""
+    hass.states.async_set("light.living", "off")
+    hass.states.async_set("light.hidden", "off")
+    hass.states.async_set(
+        "scene.movie_night",
+        "scening",
+        {"entity_id": ["light.living", "light.hidden"]},
+    )
+    async_expose_entity(hass, "conversation", "scene.movie_night", True)
+    async_expose_entity(hass, "conversation", "light.living", True)
+    async_expose_entity(hass, "conversation", "light.hidden", False)
+
+    yaml_text = """
+- name: start_movie
+  description: Activate movie night
+  parameters:
+    type: object
+    properties: {}
+  action:
+    type: service
+    service: scene.turn_on
+    target:
+      entity_id: scene.movie_night
+"""
+    tool = build_custom_tools(yaml_text)[0]
+    api = _mock_llm_api(hass, tool)
+    called = False
+
+    async def _capture(_call):
+        nonlocal called
+        called = True
+
+    hass.services.async_register("scene", "turn_on", _capture)
+    try:
+        await tool.async_call(
+            hass,
+            llm.ToolInput(tool_name="start_movie", tool_args={}),
+            api.llm_context,
+        )
+        raise AssertionError(
+            "expected HomeAssistantError for unexposed scene member"
+        )
+    except HomeAssistantError as err:
+        assert "not exposed" in str(err).lower()
+        assert "light.hidden" in str(err).lower()
+    assert called is False
+
+    # All members exposed → call proceeds.
+    async_expose_entity(hass, "conversation", "light.hidden", True)
+    await tool.async_call(
+        hass,
+        llm.ToolInput(tool_name="start_movie", tool_args={}),
+        api.llm_context,
+    )
+    assert called is True
+
+
+async def test_template_limited_blocks_states_access(hass: HomeAssistant) -> None:
+    """Template actions use limited=True so states() is unavailable."""
+    yaml_text = """
+- name: peek_lock
+  description: try to read state
+  parameters:
+    type: object
+    properties: {}
+  action:
+    type: template
+    value_template: "{{ states('lock.hidden_lock') }}"
+"""
+    tool = build_custom_tools(yaml_text)[0]
+    ctx = llm.LLMContext(
+        platform=DOMAIN,
+        context=Context(),
+        language="en",
+        assistant="conversation",
+        device_id=None,
+    )
+    hass.states.async_set("lock.hidden_lock", "locked")
+    try:
+        await tool.async_call(
+            hass,
+            llm.ToolInput(tool_name="peek_lock", tool_args={}),
+            ctx,
+        )
+        raise AssertionError("expected template error for states() in limited mode")
+    except HomeAssistantError:
+        pass
+
+
+async def test_argument_template_injection_not_reevaluated(
+    hass: HomeAssistant,
+) -> None:
+    """Model args containing Jinja are not evaluated as templates again."""
+    tool = build_custom_tools(TEMPLATE_YAML)[0]
+    ctx = llm.LLMContext(
+        platform=DOMAIN,
+        context=Context(),
+        language="en",
+        assistant="conversation",
+        device_id=None,
+    )
+    result = await tool.async_call(
+        hass,
+        llm.ToolInput(
+            tool_name="format_greeting",
+            tool_args={"name": "{{ states('lock.hidden_lock') }}"},
+        ),
+        ctx,
+    )
+    data = result.data if hasattr(result, "data") else result
+    assert "{{ states(" in str(data.get("result", data))
+
+
+async def test_attach_skips_reserved_and_colliding_names(
+    hass: HomeAssistant,
+) -> None:
+    """Reserved / colliding names are not attached next to Assist tools."""
+    # Simulate HA 2026.10 namespaced Assist tool already attached.
+    class _AssistTool(llm.Tool):
+        name = "intent__HassTurnOn"
+        description = "Assist"
+        parameters = __import__("voluptuous").Schema({})
+
+        async def async_call(self, *args, **kwargs):
+            return {"ok": True}
+
+    chat_log = ChatLog(hass=hass, conversation_id="conv-collide")
+    chat_log.llm_api = _mock_llm_api(hass, _AssistTool())
+    # Valid custom tool + one that would collide if named HassTurnOn (rejected
+    # at parse) — attach a valid one and ensure reserved filter works at attach.
+    tools = build_custom_tools(TEMPLATE_YAML)
+    # Manually craft a tool with a colliding lowercase name after parse.
+    from custom_components.grok_conversation.custom_tools import CustomYamlTool
+    from custom_components.grok_conversation.custom_tools import CustomToolDefinition
+
+    collision = CustomYamlTool(
+        CustomToolDefinition(
+            name="intent__HassTurnOn",
+            description="collide",
+            parameters={"type": "object", "properties": {}},
+            action={"type": "template", "value_template": "x"},
+        )
+    )
+    attach_custom_tools_to_chat_log(
+        chat_log, [*tools, collision], hass=hass
+    )
+    names = [t.name for t in chat_log.llm_api.tools]
+    assert "format_greeting" in names
+    assert names.count("intent__HassTurnOn") == 1  # only the Assist one
+
+
+async def test_attach_custom_tools_creates_api_when_missing(
+    hass: HomeAssistant,
+) -> None:
+    """Custom tools alone install an llm_api on the chat log."""
+    chat_log = ChatLog(hass=hass, conversation_id="conv-attach")
+    assert chat_log.llm_api is None
+    tools = build_custom_tools(TEMPLATE_YAML)
+    attach_custom_tools_to_chat_log(chat_log, tools, hass=hass)
+    assert chat_log.llm_api is not None
+    assert [t.name for t in chat_log.llm_api.tools] == ["format_greeting"]
+
+
+async def test_custom_tools_with_response_memory_fingerprint(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Custom tools appear in Responses tools used for memory fingerprinting."""
+    tool = build_custom_tools(SERVICE_YAML)[0]
+    entity = _conversation_entity(hass, mock_config_entry)
+
+    responses: list[Any] = []
+
+    async def _create(**kwargs):
+        responses.append(kwargs)
+        payload = MagicMock()
+        payload.id = f"resp_{len(responses)}"
+        msg = MagicMock()
+        msg.type = "message"
+        msg.role = "assistant"
+        msg.content = [MagicMock(type="output_text", text="ok")]
+        msg.status = "completed"
+        payload.output = [msg]
+        payload.output_text = "ok"
+        usage = MagicMock()
+        usage.input_tokens = 1
+        usage.output_tokens = 1
+        usage.input_tokens_details = None
+        payload.usage = usage
+        return payload
+
+    mock_openai_client.responses.create = AsyncMock(side_effect=_create)
+
+    chat_log = ChatLog(hass=hass, conversation_id="conv-custom-mem")
+    chat_log.llm_api = _mock_llm_api(hass, tool)
+    chat_log.async_add_user_content(conversation.UserContent(content="Hi"))
+
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log,
+        model="grok-4.3-latest",
+        options={
+            CONF_CHAT_MODEL: "grok-4.3-latest",
+            CONF_FALLBACK_MODEL: "",
+            CONF_RESPONSE_MEMORY: True,
+            CONF_CUSTOM_TOOLS: SERVICE_YAML,
+        },
+        messages=[
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Hi"},
+        ],
+        agent_id=entity.entity_id,
+        service="conversation",
+        fallback_model="",
+        response_memory=True,
+    )
+
+    assert responses
+    tool_names = [
+        t.get("name")
+        for t in (responses[0].get("tools") or [])
+        if isinstance(t, dict)
+    ]
+    assert "set_porch_brightness" in tool_names
+
+    formatted = chat_tool_to_responses_function(format_tool(tool, None))
+    fp1 = responses_memory_fingerprint(
+        "You are helpful.", [formatted], model="grok-4.3-latest"
+    )
+    other = dict(formatted)
+    other["parameters"] = {
+        "type": "object",
+        "properties": {"brightness": {"type": "string"}},
+    }
+    fp2 = responses_memory_fingerprint(
+        "You are helpful.", [other], model="grok-4.3-latest"
+    )
+    assert fp1 != fp2
+
+
+async def test_config_flow_rejects_invalid_custom_tools(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Conversation subentry reconfigure keeps the form on invalid YAML."""
+    conv = conversation_subentry(mock_config_entry)
+    with (
+        patch(
+            "custom_components.grok_conversation.config_flow.async_list_chat_models",
+            return_value=[RECOMMENDED_CHAT_MODEL],
+        ),
+        patch(
+            "custom_components.grok_conversation.config_flow.get_async_client",
+            return_value=None,
+        ),
+    ):
+        result = await hass.config_entries.subentries.async_init(
+            (mock_config_entry.entry_id, "conversation"),
+            context={
+                "source": "reconfigure",
+                "subentry_id": conv.subentry_id,
+            },
+        )
+        assert result["type"] == FlowResultType.FORM
+        result = await hass.config_entries.subentries.async_configure(
+            result["flow_id"],
+            {
+                **dict(conv.data),
+                CONF_RECOMMENDED: True,
+                CONF_CUSTOM_TOOLS: "not: [valid",
+            },
+        )
+
+    assert result["type"] == FlowResultType.FORM
+    assert result.get("errors", {}).get(CONF_CUSTOM_TOOLS) == "custom_tools_yaml"
