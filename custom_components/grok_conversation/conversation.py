@@ -31,6 +31,7 @@ from .const import (
     CONF_FAST_MODEL,
     CONF_HOME_CONTEXT,
     CONF_INTERACTION_MODE,
+    CONF_CODE_INTERPRETER,
     CONF_LIVE_SEARCH,
     CONF_LIVE_SEARCH_STRATEGY,
     CONF_LOCATION_CONTEXT,
@@ -55,6 +56,7 @@ from .const import (
     RECOMMENDED_FAST_MODEL,
     RECOMMENDED_HOME_CONTEXT,
     RECOMMENDED_INTERACTION_MODE,
+    RECOMMENDED_CODE_INTERPRETER,
     RECOMMENDED_LIVE_SEARCH,
     RECOMMENDED_LIVE_SEARCH_STRATEGY,
     RECOMMENDED_MAX_TOKENS,
@@ -516,13 +518,28 @@ class OpenAIConversationEntity(
         )
         search_filters = search_filters_from_options(options)
 
-        # Inline strategy: web_search / x_search sit beside HA tools in one
-        # Responses loop (model chooses). Skip the legacy pre-search pass.
-        if (
+        code_interpreter = bool(
+            options.get(CONF_CODE_INTERPRETER, RECOMMENDED_CODE_INTERPRETER)
+        )
+        # Inline Live Search and/or code_interpreter use the Responses loop
+        # (server tools beside HA tools). code_interpreter is Responses-only, so
+        # when it is on with Live Search enabled we also attach web/x search in
+        # the same loop (even if the strategy is still "presearch").
+        use_responses_loop = code_interpreter or (
             live_search
             and live_search != LIVE_SEARCH_OFF
             and search_strategy == LIVE_SEARCH_STRATEGY_INLINE
-        ):
+        )
+        if use_responses_loop:
+            attach_search = bool(
+                live_search
+                and live_search != LIVE_SEARCH_OFF
+                and (
+                    search_strategy == LIVE_SEARCH_STRATEGY_INLINE
+                    or code_interpreter
+                )
+            )
+            inline_mode = live_search if attach_search else None
             try:
                 await self._async_handle_chat_log(
                     chat_log,
@@ -532,9 +549,10 @@ class OpenAIConversationEntity(
                     agent_id=user_input.agent_id,
                     service="conversation",
                     fallback_model=fallback_model,
-                    inline_live_search=live_search,
+                    inline_live_search=inline_mode,
                     show_citations=show_citations_effective,
                     search_filters=search_filters,
+                    code_interpreter=code_interpreter,
                 )
             except HomeAssistantError:
                 raise

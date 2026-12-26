@@ -31,6 +31,7 @@ except ImportError:  # pragma: no cover - HA < 2026.8 may lack probatio
 ToolResult = getattr(llm, "ToolResult", None)
 
 from .api_helpers import (
+    CODE_INTERPRETER_INCLUDE_OUTPUTS,
     async_chat_completion,
     async_chat_completion_stream,
     async_delete_uploaded_files,
@@ -39,11 +40,17 @@ from .api_helpers import (
     build_live_search_tools,
     chat_messages_to_responses_input,
     chat_tool_to_responses_function,
+    code_interpreter_tool,
+    estimate_code_interpreter_cost_usd,
+    extract_code_execution_call_count,
     extract_responses_citations,
     extract_responses_function_calls,
     extract_responses_text,
+    extract_server_side_tool_usage,
     extract_usage,
+    extract_usage_cost_usd,
     format_citations,
+    format_code_interpreter_output_text,
     is_document_attachment_mime,
     normalize_attachment_mime,
     responses_output_to_input_items,
@@ -59,6 +66,8 @@ from .const import (
     CONF_TEMPERATURE,
     CONF_TOP_P,
     CONF_VISION_MODEL,
+    DEFAULT_INPUT_PRICE_PER_M,
+    DEFAULT_OUTPUT_PRICE_PER_M,
     DOCUMENT_MAX_BYTES,
     DOCUMENT_MAX_FILES,
     DOCUMENT_MAX_TOTAL_BYTES,
@@ -743,6 +752,7 @@ class GrokBaseLLMEntity(Entity):
         *,
         service: str,
         cached_tokens: int = 0,
+        extra_cost_usd: float = 0.0,
     ) -> None:
         tracker = self._usage_tracker()
         if tracker:
@@ -752,6 +762,7 @@ class GrokBaseLLMEntity(Entity):
                 completion_tokens=completion_tokens,
                 cached_tokens=cached_tokens,
                 service=service,
+                extra_cost_usd=extra_cost_usd,
             )
             budget = float(
                 self.entry.options.get(CONF_BUDGET_WARN_USD, 0) or 0
@@ -1017,12 +1028,14 @@ class GrokBaseLLMEntity(Entity):
         inline_live_search: str | None = None,
         show_citations: bool = False,
         search_filters: dict[str, Any] | None = None,
+        code_interpreter: bool = False,
     ) -> None:
         """Run chat completions + tool loop. Does not depend on ConversationInput.
 
-        When ``inline_live_search`` is a non-off Live Search mode, runs a
-        Responses API loop with ``web_search`` / ``x_search`` server tools
-        alongside HA function tools (item 3). Otherwise uses Chat Completions.
+        When ``inline_live_search`` is a non-off Live Search mode and/or
+        ``code_interpreter`` is enabled, runs a Responses API loop with
+        server tools (``web_search`` / ``x_search`` / ``code_interpreter``)
+        alongside HA function tools. Otherwise uses Chat Completions.
         """
         opts = options if options is not None else self._llm_options()
         active_model = remap_retired_chat_model(
@@ -1083,10 +1096,11 @@ class GrokBaseLLMEntity(Entity):
                 and str(inline_live_search).strip().lower()
                 not in ("", LIVE_SEARCH_OFF)
             )
+            use_code_interpreter = bool(code_interpreter)
             # Documents require Responses (input_file + file_id). Images alone
             # stay on Chat Completions. Structured output without documents
-            # also stays on Chat Completions.
-            use_responses = use_inline or has_documents
+            # also stays on Chat Completions. code_interpreter is Responses-only.
+            use_responses = use_inline or has_documents or use_code_interpreter
             if use_responses and response_format is not None and not has_documents:
                 use_responses = False
 
@@ -1134,6 +1148,7 @@ class GrokBaseLLMEntity(Entity):
                             max_iterations=max_iterations,
                             text=responses_text if has_documents else None,
                             skip_json_strip=structure is not None,
+                            code_interpreter=use_code_interpreter,
                         )
                     else:
                         await self._async_tool_loop(
@@ -1237,12 +1252,14 @@ class GrokBaseLLMEntity(Entity):
         max_iterations: int,
         text: dict[str, Any] | None = None,
         skip_json_strip: bool = False,
+        code_interpreter: bool = False,
     ) -> None:
-        """Responses loop with web_search/x_search + HA function tools.
+        """Responses loop with server tools + HA function tools.
 
-        Server-side search tools run inside xAI. Client-side ``function_call``
-        items execute through the HA LLM API, then continue via
-        ``previous_response_id`` + ``function_call_output``.
+        Server-side ``web_search`` / ``x_search`` / ``code_interpreter`` run
+        inside xAI. Client-side ``function_call`` items execute through the HA
+        LLM API, then continue via ``previous_response_id`` +
+        ``function_call_output``.
 
         Also used for document attachments (``input_file`` + ``file_id``) when
         Live Search is off — xAI file chat is Responses-only.
@@ -1284,6 +1301,11 @@ class GrokBaseLLMEntity(Entity):
                         break
 
         search_tools = build_live_search_tools(live_search, **search_filters)
+        server_tools = list(search_tools)
+        include: list[str] | None = None
+        if code_interpreter:
+            server_tools.append(code_interpreter_tool())
+            include = [CODE_INTERPRETER_INCLUDE_OUTPUTS]
         ha_tools: list[dict[str, Any]] = []
         if chat_log.llm_api:
             for tool in chat_log.llm_api.tools:
@@ -1299,7 +1321,7 @@ class GrokBaseLLMEntity(Entity):
                         getattr(tool, "name", "?"),
                         err,
                     )
-        tools = [*search_tools, *ha_tools] or None
+        tools = [*server_tools, *ha_tools] or None
 
         input_items, instructions = chat_messages_to_responses_input(request_messages)
         # Base history for id-less replay; grows with server-side output items.
@@ -1335,17 +1357,39 @@ class GrokBaseLLMEntity(Entity):
                     prompt_cache_key=chat_log.conversation_id,
                     previous_response_id=previous_response_id,
                     text=use_text,
+                    include=include,
                 )
             except openai.OpenAIError:
                 raise
 
             p_tok, c_tok, cached_tok = extract_usage(response)
+            # Prefer documented code-execution per-call fee; fall back to the
+            # gap between provider cost_in_usd_ticks and the token estimate.
+            tool_cost = estimate_code_interpreter_cost_usd(response)
+            provider_cost = extract_usage_cost_usd(response)
+            token_cost_est = (p_tok / 1_000_000) * DEFAULT_INPUT_PRICE_PER_M + (
+                c_tok / 1_000_000
+            ) * DEFAULT_OUTPUT_PRICE_PER_M
+            extra_cost = tool_cost
+            if provider_cost is not None and provider_cost > token_cost_est:
+                extra_cost = max(extra_cost, provider_cost - token_cost_est)
+            code_calls = extract_code_execution_call_count(response)
+            if code_calls or extract_server_side_tool_usage(response):
+                LOGGER.debug(
+                    "Responses server tools: usage=%s code_calls=%s "
+                    "tool_cost=$%.4f provider_cost=%s",
+                    extract_server_side_tool_usage(response),
+                    code_calls,
+                    tool_cost,
+                    f"${provider_cost:.4f}" if provider_cost is not None else "n/a",
+                )
             await self._record_usage(
                 model,
                 p_tok,
                 c_tok,
                 service=service,
                 cached_tokens=cached_tok,
+                extra_cost_usd=extra_cost,
             )
             if response.usage:
                 chat_log.async_trace(
@@ -1369,6 +1413,13 @@ class GrokBaseLLMEntity(Entity):
             text = extract_responses_text(response)
             if show_citations and not function_calls:
                 text = text + format_citations(extract_responses_citations(response))
+            # If the model produced no assistant text, surface interpreter logs.
+            if not text and code_interpreter and not function_calls:
+                text = format_code_interpreter_output_text(response)
+            elif code_interpreter:
+                ci_summary = format_code_interpreter_output_text(response)
+                if ci_summary:
+                    LOGGER.debug("code_interpreter outputs:\n%s", ci_summary)
             if text:
                 last_text = text
 
