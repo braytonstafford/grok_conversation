@@ -21,7 +21,7 @@ from custom_components.grok_conversation.ai_task import (
     parse_evaluation_response,
 )
 from custom_components.grok_conversation.entity import format_structured_output
-from tests.ha_testing import MockConfigEntry
+from ha_testing import MockConfigEntry
 
 _HAS_EVALUATE = getattr(ai_task.AITaskEntityFeature, "EVALUATE", None) is not None
 _HAS_EVALUATION_TYPES = all(

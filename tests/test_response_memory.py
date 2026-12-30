@@ -10,7 +10,7 @@ import pytest
 from homeassistant.components import conversation
 from homeassistant.components.conversation.chat_log import ChatLog
 from homeassistant.core import HomeAssistant
-from tests.ha_testing import MockConfigEntry
+from ha_testing import MockConfigEntry
 
 from custom_components.grok_conversation.api_helpers import (
     _responses_create_args,

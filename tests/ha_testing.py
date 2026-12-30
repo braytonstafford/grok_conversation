@@ -3,6 +3,9 @@
 The latest CI leg uses official ``pytest-homeassistant``; the ha-2026.7 leg
 uses ``pytest-homeassistant-custom-component``. The two packages must never be
 installed together, so tests import helpers through this module.
+
+Kept as a plain module under ``tests/`` (no ``tests/__init__.py``) so existing
+sibling imports like ``from test_conversation import ...`` keep working.
 """
 
 from __future__ import annotations
