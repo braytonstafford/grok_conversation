@@ -241,9 +241,16 @@ def parse_evaluation_response(
                 criteria = question["criteria"]
                 choice = str(item["choice"])
                 if choice not in criteria:
+                    # Model choice text can reach HA ERROR logs via str(exception).
+                    LOGGER.debug(
+                        "Grok evaluation choice for %s must be one of %s; got %r",
+                        question_id,
+                        sorted(criteria),
+                        choice,
+                    )
                     raise HomeAssistantError(
                         f"Grok evaluation choice for {question_id} must be "
-                        f"one of {sorted(criteria)}; got {choice!r}"
+                        f"one of {sorted(criteria)}"
                     )
                 probs_raw = item["probabilities"]
                 if not isinstance(probs_raw, dict):
@@ -328,9 +335,16 @@ def parse_evaluation_response(
         except HomeAssistantError:
             raise
         except (KeyError, TypeError, ValueError) as err:
+            # Parsing exceptions can embed model field values; keep those at DEBUG.
+            LOGGER.debug(
+                "Grok evaluation answer for %s is malformed: %s",
+                question_id,
+                err,
+                exc_info=True,
+            )
             raise HomeAssistantError(
-                f"Grok evaluation answer for {question_id} is malformed: {err}"
-            ) from err
+                f"Grok evaluation answer for {question_id} is malformed"
+            ) from None
     return answers
 
 

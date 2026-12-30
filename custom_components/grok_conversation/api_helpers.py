@@ -45,7 +45,7 @@ def is_xai_auth_error(err: BaseException) -> bool:
     lowered = " ".join(pieces).lower()
     return "incorrect api key" in lowered or "invalid api key" in lowered
 
-from .log_privacy import exception_log_meta
+from .log_privacy import exception_log_meta, format_ha_error
 from .const import (
     CODE_INTERPRETER_USD_PER_CALL,
     CONF_SEARCH_ALLOWED_DOMAINS,
@@ -544,13 +544,27 @@ async def async_upload_file_for_chat(
         try:
             uploaded = await client.files.create(**create_kwargs)
         except openai.OpenAIError as err:
+            LOGGER.debug(
+                "Failed to upload document `%s` to xAI detail: %s",
+                name,
+                err,
+                exc_info=True,
+            )
+            # HA may log str(exception) at ERROR (AI Task / scripts); keep
+            # the raised message metadata-only and suppress __cause__.
             raise HomeAssistantError(
-                f"Failed to upload document `{name}` to xAI: {err}"
-            ) from err
+                format_ha_error(f"Failed to upload document `{name}` to xAI", err)
+            ) from None
     except openai.OpenAIError as err:
+        LOGGER.debug(
+            "Failed to upload document `%s` to xAI detail: %s",
+            name,
+            err,
+            exc_info=True,
+        )
         raise HomeAssistantError(
-            f"Failed to upload document `{name}` to xAI: {err}"
-        ) from err
+            format_ha_error(f"Failed to upload document `{name}` to xAI", err)
+        ) from None
 
     file_id = getattr(uploaded, "id", None)
     if not file_id:
