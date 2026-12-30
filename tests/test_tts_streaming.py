@@ -545,9 +545,15 @@ async def test_entity_stream_midstream_failure_raises(
 
     request = tts_mod._TTSAudioRequest("en", {ATTR_VOICE: "eve"}, message_gen())
     response = await entity.async_stream_tts_audio(request)
-    with pytest.raises(HomeAssistantError, match="cut off"):
+    with pytest.raises(
+        HomeAssistantError,
+        match="xAI streaming TTS failed after audio started: XAIVoiceError",
+    ) as excinfo:
         async for _ in response.data_gen:
             pass
+    # HA TTS may log str(exception) at ERROR — keep body out of the message.
+    assert "cut off" not in str(excinfo.value)
+    assert excinfo.value.__cause__ is None
     post.assert_not_awaited()
 
 
@@ -584,9 +590,14 @@ async def test_entity_stream_close_after_audio_raises(
 
     request = tts_mod._TTSAudioRequest("en", {ATTR_VOICE: "eve"}, message_gen())
     response = await entity.async_stream_tts_audio(request)
-    with pytest.raises(HomeAssistantError, match="closed before audio.done"):
+    with pytest.raises(
+        HomeAssistantError,
+        match="xAI streaming TTS failed after audio started: XAIVoiceError",
+    ) as excinfo:
         async for _ in response.data_gen:
             pass
+    assert "closed before audio.done" not in str(excinfo.value)
+    assert excinfo.value.__cause__ is None
     post.assert_not_awaited()
 
 

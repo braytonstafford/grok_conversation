@@ -281,10 +281,14 @@ class OpenAIConfigFlow(ConfigFlow, domain=DOMAIN):
             if is_xai_auth_error(err):
                 errors["base"] = "invalid_auth"
             else:
-                _LOGGER.exception(
+                _LOGGER.error(
                     "Unexpected exception during validation: %s status=%s",
                     type(err).__name__,
                     getattr(err, "status_code", None),
+                )
+                _LOGGER.debug(
+                    "Unexpected exception during validation detail",
+                    exc_info=True,
                 )
                 errors["base"] = "unknown"
         else:
@@ -299,7 +303,10 @@ class OpenAIConfigFlow(ConfigFlow, domain=DOMAIN):
 
             if not info.get("voice_ok"):
                 _LOGGER.warning(
-                    "xAI key valid for chat but Voice API check failed: %s",
+                    "xAI key valid for chat but Voice API check failed"
+                )
+                _LOGGER.debug(
+                    "xAI Voice API check failed detail: %s",
                     info.get("voice_detail"),
                 )
                 # Still create — conversation works; TTS/STT may need key permissions
@@ -351,10 +358,14 @@ class OpenAIConfigFlow(ConfigFlow, domain=DOMAIN):
                 if is_xai_auth_error(err):
                     errors["base"] = "invalid_auth"
                 else:
-                    _LOGGER.exception(
+                    _LOGGER.error(
                         "Unexpected exception during reauth: %s status=%s",
                         type(err).__name__,
                         getattr(err, "status_code", None),
+                    )
+                    _LOGGER.debug(
+                        "Unexpected exception during reauth detail",
+                        exc_info=True,
                     )
                     errors["base"] = "unknown"
             else:
@@ -442,7 +453,10 @@ def _resolve_llm_hass_api(
             (api.name or "").strip().lower(): api.id for api in available_apis
         }
     except Exception as err:  # noqa: BLE001
-        _LOGGER.error("Error getting available LLM APIs: %s", err)
+        _LOGGER.error(
+            "Error getting available LLM APIs: %s", type(err).__name__
+        )
+        _LOGGER.debug("Error getting available LLM APIs detail: %s", err)
         available_apis = []
         available_api_ids = set()
         available_by_name = {}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import inspect
+import logging
 from json import JSONDecodeError
 from math import isclose
 from typing import TYPE_CHECKING, Any
@@ -30,6 +31,7 @@ from .const import (
     RECOMMENDED_IMAGE_GENERATION_MODEL,
 )
 from .entity import GrokBaseLLMEntity
+from .log_privacy import exception_log_meta, format_ha_error, log_exception_at
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigSubentry
@@ -398,8 +400,16 @@ class GrokAITaskEntity(ai_task.AITaskEntity, GrokBaseLLMEntity):
         except HomeAssistantError:
             raise
         except Exception as err:
-            LOGGER.error("Error in AI Task generate_data: %s", err, exc_info=True)
-            raise HomeAssistantError(f"Error talking to xAI: {err}") from err
+            log_exception_at(
+                LOGGER,
+                logging.ERROR,
+                "Error in AI Task generate_data",
+                err,
+                exc_info=True,
+            )
+            raise HomeAssistantError(
+                format_ha_error("Error talking to xAI", err)
+            ) from err
 
         if not isinstance(chat_log.content[-1], conversation.AssistantContent):
             raise HomeAssistantError(
@@ -418,6 +428,11 @@ class GrokAITaskEntity(ai_task.AITaskEntity, GrokBaseLLMEntity):
             data = json_loads(text)
         except JSONDecodeError as err:
             LOGGER.error(
+                "Failed to parse JSON response: %s (response_chars=%s)",
+                exception_log_meta(err),
+                len(text),
+            )
+            LOGGER.debug(
                 "Failed to parse JSON response: %s. Response: %s",
                 err,
                 text,
@@ -428,6 +443,11 @@ class GrokAITaskEntity(ai_task.AITaskEntity, GrokBaseLLMEntity):
 
         if not isinstance(data, dict):
             LOGGER.error(
+                "Structured response was not a dict: %s (response_chars=%s)",
+                type(data).__name__,
+                len(text),
+            )
+            LOGGER.debug(
                 "Structured response was not a dict: %s. Response: %s",
                 type(data).__name__,
                 text,
@@ -479,7 +499,10 @@ class GrokAITaskEntity(ai_task.AITaskEntity, GrokBaseLLMEntity):
                 reference_images=reference_images,
             )
         except openai.OpenAIError as err:
-            raise HomeAssistantError(f"Error generating image: {err}") from err
+            LOGGER.debug("AI Task generate_image detail: %s", err, exc_info=True)
+            raise HomeAssistantError(
+                format_ha_error("Error generating image", err)
+            ) from err
 
         formatted = format_images_response(
             response, model=model, response_format="b64_json"
@@ -574,13 +597,26 @@ class GrokAITaskEntity(ai_task.AITaskEntity, GrokBaseLLMEntity):
         except HomeAssistantError:
             raise
         except Exception as err:
-            LOGGER.error("Error in AI Task evaluate: %s", err, exc_info=True)
-            raise HomeAssistantError(f"Error talking to xAI: {err}") from err
+            log_exception_at(
+                LOGGER,
+                logging.ERROR,
+                "Error in AI Task evaluate",
+                err,
+                exc_info=True,
+            )
+            raise HomeAssistantError(
+                format_ha_error("Error talking to xAI", err)
+            ) from err
 
         try:
             data = json_loads(text)
         except JSONDecodeError as err:
             LOGGER.error(
+                "Failed to parse evaluation JSON: %s (response_chars=%s)",
+                exception_log_meta(err),
+                len(text),
+            )
+            LOGGER.debug(
                 "Failed to parse evaluation JSON: %s. Response: %s",
                 err,
                 text,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 from typing import Any, Literal
 
 import openai
@@ -25,6 +26,7 @@ from .api_helpers import (
     search_filters_from_options,
     should_use_live_search,
 )
+from .log_privacy import exception_log_meta, format_ha_error, log_exception_at
 from .response_memory import flatten_generated_value
 from .const import (
     CONF_AUTO_MODEL_ROUTING,
@@ -187,8 +189,12 @@ class OpenAIConversationEntity(
         try:
             return await self._async_handle_message_inner(user_input, chat_log)
         except Exception as err:  # noqa: BLE001
-            LOGGER.error(
-                "Unexpected error in conversation handler: %s", err, exc_info=True
+            log_exception_at(
+                LOGGER,
+                logging.ERROR,
+                "Unexpected error in conversation handler",
+                err,
+                exc_info=True,
             )
             intent_response = intent.IntentResponse(language=user_input.language)
             intent_response.async_set_speech(
@@ -394,7 +400,12 @@ class OpenAIConversationEntity(
                 parse_result=False,
             )
         except Exception as err:  # noqa: BLE001
-            LOGGER.warning("Error rendering configured prompt for memory: %s", err)
+            log_exception_at(
+                LOGGER,
+                logging.WARNING,
+                "Error rendering configured prompt for memory",
+                err,
+            )
             return str(prompt)
 
     async def _async_resolve_user_name(
@@ -609,7 +620,12 @@ class OpenAIConversationEntity(
                 combined_extra or None,
             )
         except conversation.ConverseError as err:
-            LOGGER.error("ConverseError in async_provide_llm_data: %s", err)
+            log_exception_at(
+                LOGGER,
+                logging.ERROR,
+                "ConverseError in async_provide_llm_data",
+                err,
+            )
             return err.as_conversation_result()
 
         memory_api_prompt = (
@@ -726,7 +742,12 @@ class OpenAIConversationEntity(
             except HomeAssistantError:
                 raise
             except openai.OpenAIError as err:
-                raise HomeAssistantError(f"Error talking to xAI: {err}") from err
+                LOGGER.debug(
+                    "Error talking to xAI (search path) detail: %s", err, exc_info=True
+                )
+                raise HomeAssistantError(
+                    format_ha_error("Error talking to xAI", err)
+                ) from err
 
             intent_response = intent.IntentResponse(language=user_input.language)
             speech = self._pick_speech_content(chat_log)
@@ -905,8 +926,9 @@ class OpenAIConversationEntity(
             except Exception as err:  # noqa: BLE001
                 LOGGER.warning(
                     "Live search path failed (%s); continuing without search context",
-                    err,
+                    exception_log_meta(err),
                 )
+                LOGGER.debug("Live search path failed detail: %s", err)
 
         # Shared chat-completions + tool loop (entity base). When
         # code_interpreter / response_memory is on after a presearch brief,
@@ -941,7 +963,10 @@ class OpenAIConversationEntity(
         except HomeAssistantError:
             raise
         except openai.OpenAIError as err:
-            raise HomeAssistantError(f"Error talking to xAI: {err}") from err
+            LOGGER.debug("Error talking to xAI detail: %s", err, exc_info=True)
+            raise HomeAssistantError(
+                format_ha_error("Error talking to xAI", err)
+            ) from err
 
         intent_response = intent.IntentResponse(language=user_input.language)
         speech = self._pick_speech_content(chat_log)

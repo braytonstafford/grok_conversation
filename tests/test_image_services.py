@@ -321,7 +321,9 @@ def test_build_kwargs_quality_dropped_for_non_2_0(
 
 def test_build_kwargs_legacy_size_style_quality(caplog: pytest.LogCaptureFixture) -> None:
     """Legacy size/style/quality validate; only mapped aspect_ratio is sent."""
-    with caplog.at_level("WARNING"):
+    import logging
+
+    with caplog.at_level(logging.DEBUG):
         kwargs = build_image_generate_kwargs(
             {
                 CONF_PROMPT: "sunset",
@@ -335,10 +337,24 @@ def test_build_kwargs_legacy_size_style_quality(caplog: pytest.LogCaptureFixture
     assert "quality" not in kwargs["extra_body"]
     assert "size" not in kwargs
     assert "style" not in kwargs
-    text = caplog.text
-    assert "size" in text and "deprecated" in text
-    assert "style" in text and "deprecated" in text
-    assert "quality" in text and "deprecated" in text
+    warning_text = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    )
+    debug_text = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.DEBUG
+    )
+    assert "size" in warning_text and "deprecated" in warning_text
+    assert "style" in warning_text and "deprecated" in warning_text
+    assert "quality" in warning_text and "deprecated" in warning_text
+    # Raw deprecated values stay off WARNING+ (#91 SF2).
+    assert "1792x1024" not in warning_text
+    assert "hd" not in warning_text
+    assert "1792x1024" in debug_text
+    assert "hd" in debug_text
 
 
 def test_format_images_url_response() -> None:

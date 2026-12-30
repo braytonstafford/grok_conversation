@@ -24,6 +24,7 @@ from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import DOMAIN
+from .log_privacy import exception_log_meta
 from .voice_api import XAIVoiceError, async_stt
 from .voice_const import (
     CONF_STT_FILLER_WORDS,
@@ -186,7 +187,8 @@ class XAIGrokSTTEntity(SpeechToTextEntity):
                     **stt_kwargs,
                 )
         except XAIVoiceError as err:
-            _LOGGER.error("xAI STT error: %s", err)
+            _LOGGER.error("xAI STT error: %s", exception_log_meta(err))
+            _LOGGER.debug("xAI STT error detail: %s", err)
             return SpeechResult(None, SpeechResultState.ERROR)
 
         if not text:

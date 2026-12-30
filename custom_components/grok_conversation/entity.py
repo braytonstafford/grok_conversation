@@ -97,6 +97,7 @@ from .const import (
     RETIRED_VISION_MODELS,
     remap_retired_chat_model,
 )
+from .log_privacy import exception_log_meta, format_ha_error
 from .exceptions import TokenLengthExceededError
 from .response_memory import (
     ResponseMemoryStore,
@@ -1007,6 +1008,11 @@ def format_tool(
         LOGGER.warning(
             "Failed to convert schema for tool %s (%s); using empty object schema",
             tool.name,
+            exception_log_meta(err),
+        )
+        LOGGER.debug(
+            "Failed to convert schema for tool %s detail: %s",
+            tool.name,
             err,
         )
         raw_schema = {"type": "object", "properties": {}}
@@ -1808,7 +1814,14 @@ class GrokBaseLLMEntity(Entity):
                     return
                 except openai.RateLimitError as err:
                     last_error = err
-                    LOGGER.error("Rate limited by xAI on %s: %s", try_model, err)
+                    LOGGER.error(
+                        "Rate limited by xAI on %s: %s",
+                        try_model,
+                        exception_log_meta(err),
+                    )
+                    LOGGER.debug(
+                        "Rate limited by xAI on %s detail: %s", try_model, err
+                    )
                     del chat_log.content[content_checkpoint:]
                     break
                 except openai.OpenAIError as err:
@@ -1837,6 +1850,11 @@ class GrokBaseLLMEntity(Entity):
                             "(%s); not trying fallback to avoid repeating "
                             "device actions",
                             try_model,
+                            exception_log_meta(err),
+                        )
+                        LOGGER.debug(
+                            "Model %s failed after state-changing tool detail: %s",
+                            try_model,
                             err,
                         )
                         break
@@ -1844,7 +1862,10 @@ class GrokBaseLLMEntity(Entity):
                     LOGGER.warning(
                         "Model %s failed (%s); trying fallback if available",
                         try_model,
-                        err,
+                        exception_log_meta(err),
+                    )
+                    LOGGER.debug(
+                        "Model %s failed detail: %s", try_model, err
                     )
                     continue
                 except TokenLengthExceededError:
@@ -1859,13 +1880,23 @@ class GrokBaseLLMEntity(Entity):
                     "Rate limited or insufficient funds"
                 ) from last_error
             if blocked_after_actions:
+                LOGGER.debug(
+                    "Error talking to xAI after device actions detail: %s",
+                    last_error,
+                    exc_info=True,
+                )
                 raise HomeAssistantError(
-                    "Error talking to xAI after one or more device actions "
-                    "may already have run — check those devices before "
-                    f"retrying: {last_error}"
+                    format_ha_error(
+                        "Error talking to xAI after one or more device actions "
+                        "may already have run — check those devices before retrying",
+                        last_error,
+                    )
                 ) from last_error
+            LOGGER.debug(
+                "Error talking to xAI detail: %s", last_error, exc_info=True
+            )
             raise HomeAssistantError(
-                f"Error talking to xAI: {last_error}"
+                format_ha_error("Error talking to xAI", last_error)
             ) from last_error
         finally:
             await async_delete_uploaded_files(client, uploaded_file_ids)
@@ -2009,6 +2040,11 @@ class GrokBaseLLMEntity(Entity):
                 except Exception as err:  # noqa: BLE001
                     LOGGER.warning(
                         "Skipping tool %s due to schema error: %s",
+                        getattr(tool, "name", "?"),
+                        exception_log_meta(err),
+                    )
+                    LOGGER.debug(
+                        "Skipping tool %s schema error detail: %s",
                         getattr(tool, "name", "?"),
                         err,
                     )
@@ -2163,8 +2199,9 @@ class GrokBaseLLMEntity(Entity):
                 LOGGER.warning(
                     "previous_response_id rejected (%s); "
                     "retrying once with full history",
-                    err,
+                    exception_log_meta(err),
                 )
+                LOGGER.debug("previous_response_id rejected detail: %s", err)
                 if memory_store is not None and chat_log.conversation_id:
                     memory_store.clear(
                         chat_log.conversation_id, subentry_id=memory_subentry
@@ -2567,6 +2604,11 @@ class GrokBaseLLMEntity(Entity):
                     except Exception as err:  # noqa: BLE001
                         LOGGER.warning(
                             "Skipping tool %s due to schema error: %s",
+                            getattr(tool, "name", "?"),
+                            exception_log_meta(err),
+                        )
+                        LOGGER.debug(
+                            "Skipping tool %s schema error detail: %s",
                             getattr(tool, "name", "?"),
                             err,
                         )
