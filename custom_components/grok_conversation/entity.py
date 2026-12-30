@@ -115,21 +115,6 @@ from .usage import UsageTracker
 # Max number of back and forth with the LLM to generate a response
 MAX_TOOL_ITERATIONS = 10
 
-# IntentTool covers many write intents; only these query intents are
-# treated as read-only once the object is proven to be HA's IntentTool.
-_INTENT_READ_ONLY_NAMES = frozenset({"HassGetState", "GetState"})
-
-# Exact modules whose tool annotations / template flags we trust. Remote MCP
-# ``readOnlyHint`` (mapped to annotations.read_only on newer HA) is excluded.
-_TRUSTED_LOCAL_TOOL_MODULES = frozenset(
-    {
-        "homeassistant.helpers.llm",
-        "homeassistant.components.homeassistant.llm",
-        "homeassistant.components.llm.llm",
-        "custom_components.grok_conversation.custom_tools",
-    }
-)
-
 # Fixed synthetic tool-result text for interrupted calls (#96). Never replay
 # raw exception text (or a sibling tool's error) back to the model.
 _SYNTHETIC_INTERRUPTED_TOOL_ERROR = "interrupted"
@@ -137,13 +122,17 @@ _SYNTHETIC_INTERRUPTED_TOOL_ERROR_TEXT = (
     "This action may already have run. Do not repeat it without checking."
 )
 
+# This integration's custom YAML tools (annotations + is_template_action).
+_CUSTOM_TOOLS_MODULE = "custom_components.grok_conversation.custom_tools"
+
 
 def _load_ha_builtin_read_only_tool_types() -> tuple[type, ...]:
     """Import HA's real built-in read-only tool classes from exact modules.
 
-    HA 2026.7 keeps GetLiveContextTool / GetDateTimeTool / IntentTool on
-    ``homeassistant.helpers.llm``. Newer cores move context/date tools into
-    component modules while IntentTool stays on helpers.
+    HA 2026.7 keeps GetLiveContext / GetDateTime / calendar / todo tools on
+    ``homeassistant.helpers.llm``. Newer cores move them into component
+    modules. IntentTool is intentionally omitted — it also backs write
+    intents, and Assist excludes HassGetState by default (#96 SF).
     """
     found: list[type] = []
     seen: set[type] = set()
@@ -158,7 +147,12 @@ def _load_ha_builtin_read_only_tool_types() -> tuple[type, ...]:
         seen.add(cls)
         found.append(cls)
 
-    for name in ("GetLiveContextTool", "GetDateTimeTool", "IntentTool"):
+    for name in (
+        "GetLiveContextTool",
+        "GetDateTimeTool",
+        "CalendarGetEventsTool",
+        "TodoGetItemsTool",
+    ):
         _add(getattr(llm, name, None), "homeassistant.helpers.llm")
 
     try:
@@ -183,15 +177,35 @@ def _load_ha_builtin_read_only_tool_types() -> tuple[type, ...]:
             "homeassistant.components.llm.llm",
         )
 
+    try:
+        calendar_llm = importlib.import_module(
+            "homeassistant.components.calendar.llm"
+        )
+    except ImportError:
+        calendar_llm = None
+    if calendar_llm is not None:
+        _add(
+            getattr(calendar_llm, "CalendarGetEventsTool", None),
+            "homeassistant.components.calendar.llm",
+        )
+
+    try:
+        todo_llm = importlib.import_module("homeassistant.components.todo.llm")
+    except ImportError:
+        todo_llm = None
+    if todo_llm is not None:
+        _add(
+            getattr(todo_llm, "TodoGetItemsTool", None),
+            "homeassistant.components.todo.llm",
+        )
+
     return tuple(found)
 
 
 _HA_BUILTIN_READ_ONLY_TOOL_TYPES = _load_ha_builtin_read_only_tool_types()
 
 # Back-compat alias used by older unit tests / imports.
-_READ_ONLY_TOOL_NAMES = _INTENT_READ_ONLY_NAMES | frozenset(
-    {"GetLiveContext", "GetDateTime"}
-)
+_READ_ONLY_TOOL_NAMES = frozenset({"GetLiveContext", "GetDateTime"})
 
 
 def _is_namespaced_tool(tool: Any) -> bool:
@@ -225,8 +239,24 @@ def _tool_origin_module(tool: Any) -> str:
 
 
 def _annotations_are_locally_trusted(unwrapped: Any) -> bool:
-    """True when annotations come from HA core or this integration — not MCP."""
-    return _tool_origin_module(unwrapped) in _TRUSTED_LOCAL_TOOL_MODULES
+    """True when annotations come from HA core or this integration — not MCP.
+
+    Accepts tools defined under ``homeassistant.helpers.*`` /
+    ``homeassistant.components.*`` (calendar, todo, history, …) while
+    rejecting the MCP client adapter that forwards remote ``readOnlyHint``.
+    Trust is always evaluated on the *unwrapped* tool so NamespacedTool
+    (defined in HA helpers) cannot launder a remote write.
+    """
+    module = _tool_origin_module(unwrapped)
+    if module == _CUSTOM_TOOLS_MODULE:
+        return True
+    if module == "homeassistant.components.mcp" or module.startswith(
+        "homeassistant.components.mcp."
+    ):
+        return False
+    return module.startswith("homeassistant.helpers.") or module.startswith(
+        "homeassistant.components."
+    )
 
 
 def _is_proven_ha_builtin_read_only(unwrapped: Any) -> bool:
@@ -236,15 +266,9 @@ def _is_proven_ha_builtin_read_only(unwrapped: Any) -> bool:
     ``GetLiveContext`` (bare or wrapped, including colliding Assist / LLM
     namespaces) must stay state-changing (#96 MF1/MF2).
     """
-    for cls in _HA_BUILTIN_READ_ONLY_TOOL_TYPES:
-        if not isinstance(unwrapped, cls):
-            continue
-        # IntentTool also backs write intents (HassTurnOn, …).
-        if cls.__name__ == "IntentTool":
-            name = getattr(unwrapped, "name", None) or ""
-            return name in _INTENT_READ_ONLY_NAMES
-        return True
-    return False
+    if not _HA_BUILTIN_READ_ONLY_TOOL_TYPES:
+        return False
+    return isinstance(unwrapped, _HA_BUILTIN_READ_ONLY_TOOL_TYPES)
 
 
 def _chat_log_has_datetime_tool(chat_log: conversation.ChatLog) -> bool:
@@ -405,11 +429,13 @@ def _tool_is_read_only(tool: Any) -> bool:
 
     Proven read-only sources (#96):
     * ``annotations.read_only=False`` always wins (explicit write).
-    * ``annotations.read_only=True`` only when the unwrapped tool is defined
-      by HA core or this integration — never remote MCP ``readOnlyHint``.
+    * ``annotations.read_only=True`` when the unwrapped tool is defined by
+      HA helpers/components (except the MCP client) or this integration —
+      never remote MCP ``readOnlyHint``.
     * Custom YAML template tools (``is_template_action``).
     * ``isinstance`` against HA's own GetLiveContextTool / GetDateTimeTool /
-      read-only IntentTool classes imported from their exact modules.
+      CalendarGetEventsTool / TodoGetItemsTool classes from their exact
+      modules. IntentTool is not allowlisted (also backs write intents).
 
     Anything else — including bare or namespaced MCP tools whose name is
     ``GetLiveContext``, or MCP servers titled Assist/HomeAssistant/LLM — is
