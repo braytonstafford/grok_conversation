@@ -245,13 +245,15 @@ def stable_exposed_entities_signature(
             items.extend(bucket_value.items())
     else:
         items = list(exposed_entities.items())
-        if items and not any(isinstance(info, dict) for _, info in items):
-            raise TypeError(
-                "flat exposure map values must be dicts with names/areas"
-            )
     for entity_id, info in items:
         if not isinstance(info, dict):
-            continue
+            # Partially malformed maps must fail closed (same as a missing
+            # helper): never silently drop invalid entries and fingerprint
+            # only the valid ones — that missed real exposure removals (#100).
+            raise TypeError(
+                f"exposure entry for {entity_id!r} must be a dict, got "
+                f"{type(info).__name__}"
+            )
         rows.append(
             {
                 "entity_id": str(entity_id),
