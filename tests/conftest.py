@@ -18,15 +18,12 @@ from custom_components.grok_conversation.const import (
     DOMAIN,
     RECOMMENDED_AI_TASK_OPTIONS,
 )
-from ha_testing import MockConfigEntry
+from ha_testing import HAS_PHACC, MockConfigEntry
 
 # PHACC must be registered via pytest_plugins. Official pytest-homeassistant
 # auto-loads through its pytest11 entry point — do not install both packages.
-try:
-    import pytest_homeassistant_custom_component  # noqa: F401
-except ImportError:  # pragma: no cover - exercised on the latest CI leg
-    pass
-else:
+# Presence is detected in ha_testing (fails if both are installed).
+if HAS_PHACC:
     pytest_plugins = "pytest_homeassistant_custom_component"
 
 

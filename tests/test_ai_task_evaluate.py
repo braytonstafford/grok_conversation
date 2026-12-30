@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -34,6 +35,16 @@ _HAS_EVALUATION_TYPES = all(
         "EvaluationTaskResult",
     )
 )
+# Latest CI leg sets GROK_REQUIRE_EVALUATE_TYPES=1 so a future HA rename/removal
+# fails the job instead of silently falling back to local stubs.
+_REQUIRE_REAL_EVALUATION_TYPES = os.environ.get("GROK_REQUIRE_EVALUATE_TYPES") == "1"
+if _REQUIRE_REAL_EVALUATION_TYPES and not (
+    _HAS_EVALUATION_TYPES and _HAS_EVALUATE
+):
+    raise RuntimeError(
+        "GROK_REQUIRE_EVALUATE_TYPES=1 but this Home Assistant build lacks "
+        "AI Task EVALUATE / Evaluation* types"
+    )
 
 
 def _ai_task_entity(hass: HomeAssistant, entry: MockConfigEntry) -> GrokAITaskEntity:
@@ -101,8 +112,9 @@ class _EvaluationTask:
 
 def _evaluation_task(**kwargs: Any) -> Any:
     """Build EvaluationTask from real HA types when available."""
-    cls = getattr(ai_task, "EvaluationTask", _EvaluationTask)
-    return cls(**kwargs)
+    if _REQUIRE_REAL_EVALUATION_TYPES or _HAS_EVALUATION_TYPES:
+        return ai_task.EvaluationTask(**kwargs)
+    return _EvaluationTask(**kwargs)
 
 
 @pytest.fixture
@@ -110,9 +122,12 @@ def stub_evaluation_types(monkeypatch: pytest.MonkeyPatch):
     """Install Evaluation* types when the installed HA build lacks them.
 
     On HA 2026.11+ (latest CI leg) the real types are already present — leave
-    them alone so evaluate tests exercise core, not stubs.
+    them alone so evaluate tests exercise core, not stubs. The latest leg also
+    sets GROK_REQUIRE_EVALUATE_TYPES=1 so missing types fail at import.
     """
-    if _HAS_EVALUATION_TYPES and _HAS_EVALUATE:
+    if _REQUIRE_REAL_EVALUATION_TYPES or (
+        _HAS_EVALUATION_TYPES and _HAS_EVALUATE
+    ):
         return
 
     monkeypatch.setattr(ai_task, "NoulAnswer", _NoulAnswer, raising=False)
@@ -223,7 +238,7 @@ def test_parse_evaluation_response_builds_typed_answers(
     assert answers["location"].probabilities == {"door": 0.8, "other": 0.2}
     assert answers["attention"].score == pytest.approx(1.1)
     assert answers["attention"].probabilities == [0.1, 0.7, 0.2]
-    if _HAS_EVALUATION_TYPES:
+    if _REQUIRE_REAL_EVALUATION_TYPES or _HAS_EVALUATION_TYPES:
         assert isinstance(answers["delivered"], ai_task.NoulAnswer)
         assert isinstance(answers["location"], ai_task.ChoiceAnswer)
         assert isinstance(answers["attention"], ai_task.ScoreAnswer)
@@ -386,7 +401,7 @@ async def test_async_evaluate_uses_structured_output_path(
 
     assert result.answers["delivered"].noul == pytest.approx(0.88)
     assert result.answers["location"].choice == "door"
-    if _HAS_EVALUATION_TYPES:
+    if _REQUIRE_REAL_EVALUATION_TYPES or _HAS_EVALUATION_TYPES:
         assert isinstance(result, ai_task.EvaluationTaskResult)
         assert isinstance(result.answers["delivered"], ai_task.NoulAnswer)
     call_kwargs = mock_openai_client.chat.completions.create.call_args.kwargs
