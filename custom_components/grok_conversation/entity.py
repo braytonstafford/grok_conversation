@@ -2157,8 +2157,12 @@ class GrokBaseLLMEntity(Entity):
                 )
             else:
                 request_messages = list(working_messages)
-                if attachment_parts and _iteration == 0:
-                    # Attach images to the last user message once
+                if attachment_parts:
+                    # Re-apply on every Chat Completions round for this turn
+                    # (#84). Each iteration rebuilds from working_messages
+                    # (text-only history); merging into a request copy keeps
+                    # the image/file parts present exactly once per request
+                    # without mutating working_messages or clearing parts.
                     for i in range(len(request_messages) - 1, -1, -1):
                         if request_messages[i].get("role") == "user":
                             content = request_messages[i].get("content")
@@ -2170,8 +2174,12 @@ class GrokBaseLLMEntity(Entity):
                                         *attachment_parts,
                                     ],
                                 }
+                            elif isinstance(content, list):
+                                request_messages[i] = {
+                                    **request_messages[i],
+                                    "content": [*content, *attachment_parts],
+                                }
                             break
-                    attachment_parts = None  # only once
 
             tools: list[dict[str, Any]] | None = None
             if chat_log.llm_api:
