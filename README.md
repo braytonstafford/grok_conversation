@@ -328,7 +328,7 @@ Do not install both plugins in one environment — they supply overlapping fixtu
 
 ## Version
 
-**Unreleased** — Don't retry the fallback model after a state-changing Assist/custom tool has already run on the primary (Chat Completions and Responses); unexpected local errors no longer fall through to the fallback (#82).
+**Unreleased** — Don't retry the fallback model after a state-changing Assist/custom tool has already been dispatched on the primary (Chat Completions and Responses); keep the tool history and warn that actions may already have run. Mid-stream httpx timeouts/disconnects still fall back when no write ran. Unexpected local errors no longer fall through to the fallback (#82).
 
 **1.13.0** (2026-12-30) — Custom YAML tools hardenings (#80): enforce declared parameter constraints (`enum`, min/max, length, pattern, `additionalProperties: false`, nested `items`/`properties`, inferred types, reject NaN/Inf; compile patterns at config time) before any service call — previously accepted nested schema keys such as `uniqueItems` / `examples` or schema-valued `additionalProperties` now invalidate the saved YAML at load (fail-safe). Require Assist exposure for `service: script.<name>` the same as `type: script`; honor `target.exclude` only (`data.exclude` is script-only passthrough; rejected for other domains), reject unknown/null/empty exclude selector values, normalize entity ids, recursively expand helper groups (light/switch/cover/…) and old-style groups via the `entity_id` attribute for includes, excludes, and scene members (deny when a scene would still reach an excluded entity); combine colliding target/data selectors; check `scene.apply` `data.entities` exposure; in **Chat Only** mode attach only `type: template` tools.
 

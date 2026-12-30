@@ -256,7 +256,67 @@ class _ReadOnlyRecordingTool(llm.Tool):
         return data
 
 
+class _RaisingAfterActTool(llm.Tool):
+    """State-changing tool that acts then raises an OpenAIError (SF1)."""
+
+    name = "test_light"
+    description = "Control a test light"
+    parameters = vol.Schema({vol.Required("action"): str}, extra=vol.ALLOW_EXTRA)
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    async def async_call(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> Any:
+        self.calls.append(dict(tool_input.tool_args))
+        raise openai.APIError(
+            message="tool-side openai failure after act",
+            request=MagicMock(),
+            body=None,
+        )
+
+
+class _RaisingReadOnlyTool(llm.Tool):
+    """Read-only tool that raises OpenAIError (parallel-batch sibling)."""
+
+    name = "GetLiveContext"
+    description = "Read live entity state"
+    parameters = vol.Schema({}, extra=vol.ALLOW_EXTRA)
+
+    def __init__(self) -> None:
+        annotations_cls = getattr(llm, "ToolAnnotations", None)
+        if annotations_cls is not None:
+            self.annotations = annotations_cls(
+                read_only=True,
+                destructive=False,
+                idempotent=True,
+                open_world=False,
+            )
+
+    async def async_call(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> Any:
+        raise openai.APIError(
+            message="read-only sibling openai failure",
+            request=MagicMock(),
+            body=None,
+        )
+
+
 def _mock_llm_api(hass: HomeAssistant, tool: llm.Tool) -> llm.APIInstance:
+    return _mock_llm_api_multi(hass, [tool])
+
+
+def _mock_llm_api_multi(
+    hass: HomeAssistant, tools: list[llm.Tool]
+) -> llm.APIInstance:
     api = MagicMock(spec=llm.API)
     api.hass = hass
     api.id = "test"
@@ -271,7 +331,7 @@ def _mock_llm_api(hass: HomeAssistant, tool: llm.Tool) -> llm.APIInstance:
             assistant="conversation",
             device_id=None,
         ),
-        tools=[tool],
+        tools=list(tools),
     )
 
 
@@ -426,7 +486,9 @@ async def test_conversation_fallback_skips_after_state_changing_tool(
         {"role": "system", "content": "You are helpful."},
         {"role": "user", "content": "Turn on the light"},
     ]
-    with pytest.raises(HomeAssistantError, match="Error talking to xAI"):
+    with pytest.raises(
+        HomeAssistantError, match="device actions may already have run"
+    ):
         await entity._async_handle_chat_log(  # noqa: SLF001
             chat_log,
             model="grok-4.3-latest",
@@ -449,6 +511,131 @@ async def test_conversation_fallback_skips_after_state_changing_tool(
         for c in mock_openai_client.chat.completions.create.await_args_list
     ]
     assert models == ["grok-4.3-latest", "grok-4.3-latest"]
+    # Action history is kept so the user can see what already ran (SF2).
+    assert any(
+        isinstance(c, conversation.ToolResultContent)
+        and getattr(c, "tool_name", None) == "test_light"
+        for c in chat_log.content
+    )
+    assert any(
+        isinstance(c, conversation.AssistantContent) and c.tool_calls
+        for c in chat_log.content
+    )
+
+
+async def test_conversation_fallback_blocked_when_tool_raises_openai_error(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """A write that acts then raises OpenAIError still blocks fallback (SF1)."""
+    tool = _RaisingAfterActTool()
+    entity = _conversation_entity(hass, mock_config_entry)
+
+    mock_openai_client.chat.completions.create = _streaming_create_mock(
+        [
+            _completion_response(
+                tool_calls=[_tool_call("test_light", '{"action":"turn_on"}')]
+            ),
+            _completion_response("Should not reach fallback."),
+        ]
+    )
+
+    chat_log = ChatLog(hass=hass, conversation_id="conv-tool-openai-err")
+    chat_log.llm_api = _mock_llm_api(hass, tool)
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="Turn on the light")
+    )
+
+    with pytest.raises(
+        HomeAssistantError, match="device actions may already have run"
+    ):
+        await entity._async_handle_chat_log(  # noqa: SLF001
+            chat_log,
+            model="grok-4.3-latest",
+            options={
+                CONF_CHAT_MODEL: "grok-4.3-latest",
+                CONF_FALLBACK_MODEL: "grok-4.6",
+            },
+            messages=[
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": "Turn on the light"},
+            ],
+            agent_id=entity.entity_id,
+            service="conversation",
+            fallback_model="grok-4.6",
+        )
+
+    assert tool.calls == [{"action": "turn_on"}]
+    assert mock_openai_client.chat.completions.create.await_count == 1
+    assert "grok-4.6" not in [
+        c.kwargs["model"]
+        for c in mock_openai_client.chat.completions.create.await_args_list
+    ]
+    # Dispatched write is visible even without a ToolResultContent.
+    assert any(
+        isinstance(c, conversation.AssistantContent)
+        and c.tool_calls
+        and any(getattr(tc, "tool_name", None) == "test_light" for tc in c.tool_calls)
+        for c in chat_log.content
+    )
+
+
+async def test_conversation_fallback_blocked_parallel_write_when_sibling_raises(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Parallel batch: write dispatched alongside a raising sibling blocks fallback."""
+    write_tool = _RecordingTool()
+    raising = _RaisingReadOnlyTool()
+    entity = _conversation_entity(hass, mock_config_entry)
+
+    mock_openai_client.chat.completions.create = _streaming_create_mock(
+        [
+            _completion_response(
+                tool_calls=[
+                    _tool_call("test_light", '{"action":"turn_on"}', call_id="w1"),
+                    _tool_call("GetLiveContext", "{}", call_id="r1"),
+                ]
+            ),
+            _completion_response("Should not reach fallback."),
+        ]
+    )
+
+    chat_log = ChatLog(hass=hass, conversation_id="conv-parallel-raise")
+    chat_log.llm_api = _mock_llm_api_multi(hass, [write_tool, raising])
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="Toggle and check")
+    )
+
+    with pytest.raises(
+        HomeAssistantError, match="device actions may already have run"
+    ):
+        await entity._async_handle_chat_log(  # noqa: SLF001
+            chat_log,
+            model="grok-4.3-latest",
+            options={
+                CONF_CHAT_MODEL: "grok-4.3-latest",
+                CONF_FALLBACK_MODEL: "grok-4.6",
+            },
+            messages=[
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": "Toggle and check"},
+            ],
+            agent_id=entity.entity_id,
+            service="conversation",
+            fallback_model="grok-4.6",
+        )
+
+    # Write was at least dispatched (may or may not have finished before raise).
+    assert any(
+        isinstance(c, conversation.AssistantContent)
+        and c.tool_calls
+        and any(getattr(tc, "tool_name", None) == "test_light" for tc in c.tool_calls)
+        for c in chat_log.content
+    )
+    assert mock_openai_client.chat.completions.create.await_count == 1
 
 
 async def test_conversation_fallback_allows_after_read_only_tool(
@@ -502,9 +689,145 @@ async def test_conversation_fallback_allows_after_read_only_tool(
         for c in mock_openai_client.chat.completions.create.await_args_list
     ]
     assert models == ["grok-4.3-latest", "grok-4.3-latest", "grok-4.6"]
+    fallback_kwargs = mock_openai_client.chat.completions.create.await_args_list[2].kwargs
+    assert fallback_kwargs["model"] == "grok-4.6"
+    roles = [m.get("role") for m in fallback_kwargs["messages"]]
+    assert roles == ["system", "user"]
+    assert "tool" not in roles
     assert any(
         isinstance(c, conversation.AssistantContent)
         and c.content == "Fallback after context lookup."
+        for c in chat_log.content
+    )
+
+
+async def test_conversation_fallback_blocked_after_write_then_readonly_round(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """A later read-only round does not clear an earlier write in the attempt."""
+    write_tool = _RecordingTool()
+    read_tool = _ReadOnlyRecordingTool()
+    entity = _conversation_entity(hass, mock_config_entry)
+
+    mock_openai_client.chat.completions.create = _streaming_create_mock(
+        [
+            _completion_response(
+                tool_calls=[_tool_call("test_light", '{"action":"turn_on"}')]
+            ),
+            _completion_response(
+                tool_calls=[_tool_call("GetLiveContext", "{}", call_id="call_2")]
+            ),
+            openai.APIConnectionError(
+                message="boom after write+read",
+                request=MagicMock(),
+            ),
+            _completion_response("Should not reach fallback."),
+        ]
+    )
+
+    chat_log = ChatLog(hass=hass, conversation_id="conv-write-then-read")
+    chat_log.llm_api = _mock_llm_api_multi(hass, [write_tool, read_tool])
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="Turn on then check")
+    )
+
+    with pytest.raises(
+        HomeAssistantError, match="device actions may already have run"
+    ):
+        await entity._async_handle_chat_log(  # noqa: SLF001
+            chat_log,
+            model="grok-4.3-latest",
+            options={
+                CONF_CHAT_MODEL: "grok-4.3-latest",
+                CONF_FALLBACK_MODEL: "grok-4.6",
+            },
+            messages=[
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": "Turn on then check"},
+            ],
+            agent_id=entity.entity_id,
+            service="conversation",
+            fallback_model="grok-4.6",
+        )
+
+    assert write_tool.calls == [{"action": "turn_on"}]
+    assert read_tool.calls == [{}]
+    assert mock_openai_client.chat.completions.create.await_count == 3
+    models = [
+        c.kwargs["model"]
+        for c in mock_openai_client.chat.completions.create.await_args_list
+    ]
+    assert "grok-4.6" not in models
+
+
+async def test_conversation_new_turn_fallback_after_prior_write(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """A prior turn's write is outside the checkpoint and does not block fallback."""
+    tool = _RecordingTool()
+    entity = _conversation_entity(hass, mock_config_entry)
+
+    # Seed chat_log with a completed prior write turn (before this attempt).
+    chat_log = ChatLog(hass=hass, conversation_id="conv-prior-write")
+    chat_log.llm_api = _mock_llm_api(hass, tool)
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="Turn on the light")
+    )
+    async for _ in chat_log.async_add_assistant_content(
+        conversation.AssistantContent(
+            agent_id=entity.entity_id,
+            content="",
+            tool_calls=[
+                llm.ToolInput(
+                    id="prior_call",
+                    tool_name="test_light",
+                    tool_args={"action": "turn_on"},
+                )
+            ],
+        )
+    ):
+        pass
+    # Prior write already recorded in tool.calls via the chat log execution.
+    assert tool.calls == [{"action": "turn_on"}]
+
+    mock_openai_client.chat.completions.create = _streaming_create_mock(
+        [
+            openai.APITimeoutError(request=MagicMock()),
+            _completion_response("Fallback on a fresh turn."),
+        ]
+    )
+    chat_log.async_add_user_content(conversation.UserContent(content="Hi again"))
+
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log,
+        model="grok-4.3-latest",
+        options={
+            CONF_CHAT_MODEL: "grok-4.3-latest",
+            CONF_FALLBACK_MODEL: "grok-4.6",
+        },
+        messages=[
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Hi again"},
+        ],
+        agent_id=entity.entity_id,
+        service="conversation",
+        fallback_model="grok-4.6",
+    )
+
+    # No second device action from the failed primary / fallback.
+    assert tool.calls == [{"action": "turn_on"}]
+    models = [
+        c.kwargs["model"]
+        for c in mock_openai_client.chat.completions.create.await_args_list
+    ]
+    assert models == ["grok-4.3-latest", "grok-4.6"]
+    assert any(
+        isinstance(c, conversation.AssistantContent)
+        and c.content == "Fallback on a fresh turn."
         for c in chat_log.content
     )
 

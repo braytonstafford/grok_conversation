@@ -319,7 +319,9 @@ async def test_inline_search_fallback_skips_after_state_changing_tool(
         conversation.UserContent(content="Turn on the light")
     )
 
-    with pytest.raises(HomeAssistantError, match="Error talking to xAI"):
+    with pytest.raises(
+        HomeAssistantError, match="device actions may already have run"
+    ):
         await entity._async_handle_chat_log(  # noqa: SLF001
             chat_log,
             model="grok-4.3-latest",
@@ -348,6 +350,12 @@ async def test_inline_search_fallback_skips_after_state_changing_tool(
         for c in mock_openai_client.responses.create.await_args_list
     ]
     assert models == ["grok-4.3-latest", "grok-4.3-latest"]
+    # Action history is kept so the user can see what already ran.
+    assert any(
+        isinstance(c, conversation.ToolResultContent)
+        and getattr(c, "tool_name", None) == "test_light"
+        for c in chat_log.content
+    )
 
 
 async def test_inline_search_only_no_ha_tools(

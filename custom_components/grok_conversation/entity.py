@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator, AsyncIterable, Callable
 from dataclasses import dataclass, field
+import importlib
 import inspect
 import json
 from pathlib import Path
@@ -94,52 +95,209 @@ from .usage import UsageTracker
 # Max number of back and forth with the LLM to generate a response
 MAX_TOOL_ITERATIONS = 10
 
-# Assist tools that only read state. HA 2026.7 lacks ToolAnnotations, so these
-# names keep read-only detection working on the minimum supported core.
-_READ_ONLY_TOOL_NAMES = frozenset({"GetLiveContext", "GetDateTime"})
+# Assist / known read-only state-query tools. Used when ToolAnnotations are
+# absent (HA 2026.7) or the tool is not on llm_api. Explicit
+# ``annotations.read_only=False`` always wins over this list.
+_READ_ONLY_TOOL_NAMES = frozenset(
+    {
+        "GetLiveContext",
+        "GetDateTime",
+        "HassGetState",
+        "GetState",
+    }
+)
+
+
+def _unwrap_llm_tool(tool: Any) -> Any:
+    """Unwrap HA ``NamespacedTool`` wrappers to the underlying tool."""
+    seen: set[int] = set()
+    current = tool
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        inner = getattr(current, "tool", None)
+        if inner is None or inner is current:
+            break
+        # NamespacedTool exposes ``namespace`` + ``tool``; don't unwrap
+        # unrelated objects that happen to have a ``tool`` attribute.
+        if type(current).__name__ == "NamespacedTool" or hasattr(
+            current, "namespace"
+        ):
+            current = inner
+            continue
+        break
+    return current
+
+
+def _tool_base_name(name: str) -> str:
+    """Strip a MergedAPI ``namespace__`` prefix when present."""
+    if "__" in name:
+        return name.rsplit("__", 1)[-1]
+    return name
 
 
 def _tool_is_read_only(tool: Any) -> bool:
     """Return True when a tool is known not to change device state."""
+    tool = _unwrap_llm_tool(tool)
     annotations = getattr(tool, "annotations", None)
-    if annotations is not None and getattr(annotations, "read_only", None) is True:
-        return True
+    if annotations is not None:
+        read_only = getattr(annotations, "read_only", None)
+        if read_only is True:
+            return True
+        if read_only is False:
+            # Explicit write annotation overrides the known-name heuristic.
+            return False
     if getattr(tool, "is_template_action", False):
         return True
     name = getattr(tool, "name", None) or ""
-    return name in _READ_ONLY_TOOL_NAMES
+    return _tool_base_name(name) in _READ_ONLY_TOOL_NAMES
+
+
+def _tool_name_is_state_changing(
+    tool_name: str, tools_by_name: dict[str, Any]
+) -> bool:
+    """True when ``tool_name`` is not known to be read-only."""
+    if not tool_name:
+        return True
+    tool = tools_by_name.get(tool_name)
+    if tool is None:
+        base = _tool_base_name(tool_name)
+        tool = tools_by_name.get(base)
+    if tool is not None:
+        return not _tool_is_read_only(tool)
+    return _tool_base_name(tool_name) not in _READ_ONLY_TOOL_NAMES
+
+
+def _chat_log_tools_by_name(chat_log: conversation.ChatLog) -> dict[str, Any]:
+    """Map tool names (including NamespacedTool + unwrapped) to tools."""
+    tools_by_name: dict[str, Any] = {}
+    llm_api = getattr(chat_log, "llm_api", None)
+    if llm_api is None:
+        return tools_by_name
+    for tool in getattr(llm_api, "tools", None) or ():
+        name = getattr(tool, "name", None)
+        if isinstance(name, str) and name:
+            tools_by_name[name] = tool
+        unwrapped = _unwrap_llm_tool(tool)
+        uname = getattr(unwrapped, "name", None)
+        if isinstance(uname, str) and uname and uname not in tools_by_name:
+            tools_by_name[uname] = tool
+    return tools_by_name
 
 
 def _chat_log_ran_state_changing_tool(
     chat_log: conversation.ChatLog, checkpoint: int
 ) -> bool:
-    """True if a non-read-only tool result was added after ``checkpoint``.
+    """True if a non-read-only tool was dispatched after ``checkpoint``.
 
-    Used to decide whether a failed primary model may fall through to the
-    fallback: device actions cannot be undone, so repeating them is unsafe.
+    Inspects both ``ToolResultContent`` and non-external
+    ``AssistantContent.tool_calls``. The latter covers tools that acted and
+    then raised before HA recorded a result (e.g. a bare ``OpenAIError``),
+    and parallel batches where a later sibling fails after a write.
     """
-    tools_by_name: dict[str, Any] = {}
-    llm_api = getattr(chat_log, "llm_api", None)
-    if llm_api is not None:
-        for tool in getattr(llm_api, "tools", None) or ():
-            name = getattr(tool, "name", None)
-            if isinstance(name, str) and name:
-                tools_by_name[name] = tool
+    tools_by_name = _chat_log_tools_by_name(chat_log)
 
     for content in chat_log.content[checkpoint:]:
-        if not isinstance(content, conversation.ToolResultContent):
+        if isinstance(content, conversation.ToolResultContent):
+            tool_name = getattr(content, "tool_name", None) or ""
+            if _tool_name_is_state_changing(tool_name, tools_by_name):
+                return True
             continue
-        tool_name = getattr(content, "tool_name", None) or ""
-        tool = tools_by_name.get(tool_name)
-        if tool is None:
-            # Unknown tool — treat as state-changing unless the name is known
-            # read-only (e.g. Assist tools not present on this llm_api mock).
-            if tool_name in _READ_ONLY_TOOL_NAMES:
+        if not isinstance(content, conversation.AssistantContent):
+            continue
+        for tool_call in getattr(content, "tool_calls", None) or ():
+            if getattr(tool_call, "external", False):
                 continue
-            return True
-        if not _tool_is_read_only(tool):
-            return True
+            tool_name = (
+                getattr(tool_call, "tool_name", None)
+                or getattr(tool_call, "name", None)
+                or ""
+            )
+            if _tool_name_is_state_changing(str(tool_name), tools_by_name):
+                return True
     return False
+
+
+def _httpx_error_kind(err: BaseException) -> Literal["timeout", "connection"] | None:
+    """Classify raw httpx / httpx2 transport errors from stream iteration."""
+    for cls in type(err).mro():
+        module = getattr(cls, "__module__", "") or ""
+        if "httpx" not in module:
+            continue
+        name = cls.__name__
+        if name in (
+            "TimeoutException",
+            "ReadTimeout",
+            "WriteTimeout",
+            "ConnectTimeout",
+            "PoolTimeout",
+        ):
+            return "timeout"
+        if name in (
+            "RemoteProtocolError",
+            "LocalProtocolError",
+            "ConnectError",
+            "ReadError",
+            "WriteError",
+            "NetworkError",
+            "ProtocolError",
+            "ProxyError",
+            "UnsupportedProtocol",
+            "TransportError",
+        ):
+            return "connection"
+    return None
+
+
+def _synthetic_httpx_request() -> Any:
+    """Build a minimal httpx/httpx2 Request for mapped OpenAI errors."""
+    for mod_name in ("httpx2", "httpx"):
+        try:
+            mod = importlib.import_module(mod_name)
+            return mod.Request("POST", "https://api.x.ai/v1/chat/completions")
+        except Exception:  # noqa: BLE001
+            continue
+    return SimpleNamespace(
+        method="POST",
+        url="https://api.x.ai/v1/chat/completions",
+    )
+
+
+def _map_stream_transport_error(err: BaseException) -> openai.OpenAIError | None:
+    """Map a raw httpx transport error to an OpenAI API connection/timeout."""
+    kind = _httpx_error_kind(err)
+    if kind is None:
+        return None
+    request = getattr(err, "request", None) or _synthetic_httpx_request()
+    if kind == "timeout":
+        return openai.APITimeoutError(request=request)
+    return openai.APIConnectionError(
+        message=str(err) or "Connection error.",
+        request=request,
+    )
+
+
+async def map_upstream_stream_transport_errors(
+    stream: AsyncIterable[Any],
+) -> AsyncGenerator[Any, None]:
+    """Yield upstream chunks; remap httpx transport errors to OpenAI errors.
+
+    The OpenAI SDK maps transport failures while *sending* a request, but
+    while *reading* a stream raw ``httpx`` / ``httpx2`` errors escape. Remap
+    those so Assist streaming still uses the fallback model path (AC-1).
+
+    Scoped to the upstream Chat Completions stream only — HA tool exceptions
+    must not be reclassified as xAI failures.
+    """
+    try:
+        async for chunk in stream:
+            yield chunk
+    except openai.OpenAIError:
+        raise
+    except Exception as err:
+        mapped = _map_stream_transport_error(err)
+        if mapped is not None:
+            raise mapped from err
+        raise
 
 
 @dataclass
@@ -1212,6 +1370,7 @@ class GrokBaseLLMEntity(Entity):
                 models_to_try.append(str(fb))
 
             last_error: Exception | None = None
+            blocked_after_actions = False
             for try_model in models_to_try:
                 # Fresh message copy + chat_log checkpoint so a failed primary
                 # attempt does not leak partial tool turns into the fallback.
@@ -1272,8 +1431,10 @@ class GrokBaseLLMEntity(Entity):
                     ran_state_changing = _chat_log_ran_state_changing_tool(
                         chat_log, content_checkpoint
                     )
-                    del chat_log.content[content_checkpoint:]
                     if ran_state_changing:
+                        blocked_after_actions = True
+                        # Keep tool history so the user can see what already
+                        # ran before retrying (SF2).
                         LOGGER.warning(
                             "Model %s failed after a state-changing tool "
                             "(%s); not trying fallback to avoid repeating "
@@ -1282,6 +1443,7 @@ class GrokBaseLLMEntity(Entity):
                             err,
                         )
                         break
+                    del chat_log.content[content_checkpoint:]
                     LOGGER.warning(
                         "Model %s failed (%s); trying fallback if available",
                         try_model,
@@ -1298,6 +1460,12 @@ class GrokBaseLLMEntity(Entity):
             if isinstance(last_error, openai.RateLimitError):
                 raise HomeAssistantError(
                     "Rate limited or insufficient funds"
+                ) from last_error
+            if blocked_after_actions:
+                raise HomeAssistantError(
+                    "Error talking to xAI after one or more device actions "
+                    "may already have run — check those devices before "
+                    f"retrying: {last_error}"
                 ) from last_error
             raise HomeAssistantError(
                 f"Error talking to xAI: {last_error}"
@@ -1788,7 +1956,10 @@ class GrokBaseLLMEntity(Entity):
             async for content in chat_log.async_add_delta_content_stream(
                 agent_id,
                 transform_chat_completion_stream(
-                    stream,
+                    # Remap raw httpx transport errors from *reading* the
+                    # upstream stream so Assist still falls back (MF1 / #82).
+                    # HA tool exceptions stay outside this wrapper.
+                    map_upstream_stream_transport_errors(stream),
                     parse_tool_calls=self._openai_tool_calls_to_ha,
                     state=state,
                 ),
