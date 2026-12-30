@@ -4,20 +4,20 @@
 # openai 2.21.0 matches HA 2026.7.0 package_constraints / openai_conversation
 # and satisfies manifest openai>=2.21.0,<4. Exercises the pre-ToolResult
 # code path (ToolResult arrived in HA 2026.10).
-openai==2.21.0
+openai==3.76.1
 voluptuous-openapi
 pytest-homeassistant-custom-component==0.13.344
 # Keep extras aligned with HA 2026.7 package_constraints where pinned.
 # home-assistant-bluetooth only requires habluetooth>=4.0; without this pin
 # pip resolves habluetooth 10+ which dropped habluetooth.util.recover_adapter
 # (PHACC mock_bluetooth_adapters still patches that symbol).
-habluetooth==6.25.1
+habluetooth==10.0.1
 ha-ffmpeg==3.2.2
-hassil==3.8.0
-home-assistant-intents==2026.6.24
-PyTurboJPEG==1.8.3
-mutagen==1.47.0
-xmltodict==1.0.4
+hassil==3.13.1
+home-assistant-intents==2026.12.1
+PyTurboJPEG==2.6.1
+mutagen==1.48.1
+xmltodict==1.1.1
 jsonpath-python==1.1.6
-beautifulsoup4==4.13.3
-lxml==6.1.2
+beautifulsoup4==4.15.0
+lxml==6.2.1
