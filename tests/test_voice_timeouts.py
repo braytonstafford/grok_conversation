@@ -3,13 +3,29 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+from collections.abc import AsyncGenerator
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.components.stt import (
+    AudioBitRates,
+    AudioChannels,
+    AudioCodecs,
+    AudioFormats,
+    AudioSampleRates,
+    SpeechMetadata,
+    SpeechResultState,
+)
+from homeassistant.components.tts import ATTR_VOICE
 from homeassistant.const import CONF_API_KEY
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.grok_conversation import stt as stt_mod
+from custom_components.grok_conversation import tts as tts_mod
 from custom_components.grok_conversation.config_flow import (
     RECOMMENDED_AI_TASK_OPTIONS,
     RECOMMENDED_CONVERSATION_OPTIONS,
@@ -188,12 +204,142 @@ async def test_setup_continues_when_voice_probe_times_out(
     data = hass.data[DOMAIN][entry.entry_id]
     assert data["voice_ok"] is False
     assert "probe timeout" in data["voice_detail"]
-    assert any(
-        "xAI Voice API not available" in record.message for record in caplog.records
-    )
+    warning_records = [
+        record
+        for record in caplog.records
+        if "xAI Voice API not available" in record.message
+    ]
+    assert warning_records
+    assert all(record.levelno == logging.WARNING for record in warning_records)
 
     entity_ids = hass.states.async_entity_ids()
     assert any(eid.startswith("conversation.") for eid in entity_ids)
     assert any(eid.startswith("ai_task.") for eid in entity_ids)
     assert any(eid.startswith("tts.") for eid in entity_ids)
     assert any(eid.startswith("stt.") for eid in entity_ids)
+
+
+@pytest.mark.asyncio
+async def test_entity_stream_timeout_falls_back_to_post(
+    hass: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Streaming TimeoutError before audio falls back to unary POST (AC-2)."""
+    if tts_mod._TTSAudioRequest is None or tts_mod._TTSAudioResponse is None:
+        pytest.skip("HA build lacks TTSAudioRequest/TTSAudioResponse")
+
+    entry = MagicMock()
+    entry.entry_id = "test-entry"
+    entry.title = "Grok"
+    entry.data = {"api_key": "k"}
+    entry.options = {}
+
+    entity = tts_mod.XAIGrokTTSEntity(entry, {"eve": "Eve"})
+    entity.hass = hass
+
+    async def timeout_stream(*args: Any, **kwargs: Any) -> AsyncGenerator[bytes]:
+        text_parts = kwargs.get("text_parts")
+        if text_parts is not None:
+            async for _ in text_parts:
+                pass
+        raise XAIVoiceError("xAI TTS WebSocket connect timed out after 30s") from (
+            TimeoutError("ws connect timeout")
+        )
+        yield b""  # pragma: no cover — make this an async generator
+
+    monkeypatch.setattr(tts_mod, "async_tts_stream", timeout_stream)
+    monkeypatch.setattr(
+        tts_mod, "async_get_clientsession", lambda _hass: MagicMock()
+    )
+    monkeypatch.setattr(
+        tts_mod, "async_tts", AsyncMock(return_value=b"post-after-timeout")
+    )
+
+    async def message_gen() -> AsyncGenerator[str]:
+        yield "Fallback please."
+
+    request = tts_mod._TTSAudioRequest("en", {ATTR_VOICE: "eve"}, message_gen())
+    response = await entity.async_stream_tts_audio(request)
+    assert [c async for c in response.data_gen] == [b"post-after-timeout"]
+    tts_mod.async_tts.assert_awaited_once()
+    assert tts_mod.async_tts.await_args.kwargs["text"] == "Fallback please."
+
+
+@pytest.mark.asyncio
+async def test_entity_stream_fallback_timeout_raises_home_assistant_error(
+    hass: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Streaming failure + unary TimeoutError → HomeAssistantError (AC-2)."""
+    if tts_mod._TTSAudioRequest is None or tts_mod._TTSAudioResponse is None:
+        pytest.skip("HA build lacks TTSAudioRequest/TTSAudioResponse")
+
+    entry = MagicMock()
+    entry.entry_id = "test-entry"
+    entry.title = "Grok"
+    entry.data = {"api_key": "k"}
+    entry.options = {}
+
+    entity = tts_mod.XAIGrokTTSEntity(entry, {"eve": "Eve"})
+    entity.hass = hass
+
+    async def boom_stream(*args: Any, **kwargs: Any) -> AsyncGenerator[bytes]:
+        text_parts = kwargs.get("text_parts")
+        if text_parts is not None:
+            async for _ in text_parts:
+                pass
+        raise XAIVoiceError("ws down")
+        yield b""  # pragma: no cover — make this an async generator
+
+    monkeypatch.setattr(tts_mod, "async_tts_stream", boom_stream)
+    monkeypatch.setattr(
+        tts_mod,
+        "async_get_clientsession",
+        lambda _hass: _session_raising(TimeoutError("post timeout")),
+    )
+
+    async def message_gen() -> AsyncGenerator[str]:
+        yield "Fallback please."
+
+    request = tts_mod._TTSAudioRequest("en", {ATTR_VOICE: "eve"}, message_gen())
+    response = await entity.async_stream_tts_audio(request)
+    with pytest.raises(HomeAssistantError, match="network error") as excinfo:
+        async for _ in response.data_gen:
+            pass
+    assert isinstance(excinfo.value.__cause__, XAIVoiceError)
+    assert isinstance(excinfo.value.__cause__.__cause__, TimeoutError)
+
+
+@pytest.mark.asyncio
+async def test_stt_entity_timeout_returns_error(
+    hass: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """STT entity maps TimeoutError via XAIVoiceError → ERROR (AC-2)."""
+    entry = MagicMock()
+    entry.entry_id = "test-entry"
+    entry.title = "Grok"
+    entry.data = {"api_key": "k"}
+    entry.options = {}
+
+    entity = stt_mod.XAIGrokSTTEntity(entry)
+    entity.hass = hass
+
+    monkeypatch.setattr(
+        stt_mod,
+        "async_get_clientsession",
+        lambda _hass: _session_raising(TimeoutError("stt timeout")),
+    )
+
+    metadata = SpeechMetadata(
+        language="en",
+        format=AudioFormats.WAV,
+        codec=AudioCodecs.PCM,
+        bit_rate=AudioBitRates.BITRATE_16,
+        sample_rate=AudioSampleRates.SAMPLERATE_16000,
+        channel=AudioChannels.CHANNEL_MONO,
+    )
+
+    async def audio_stream() -> AsyncGenerator[bytes]:
+        yield b"\x00\x01" * 8
+
+    result = await entity.async_process_audio_stream(metadata, audio_stream())
+    assert result.text is None
+    assert result.result == SpeechResultState.ERROR
