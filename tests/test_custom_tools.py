@@ -1488,10 +1488,24 @@ async def test_chat_only_dropped_tool_call_by_name_errors(
 
 def _helper_group_state(
     hass: HomeAssistant, group_id: str, members: list[str]
-) -> None:
-    """Simulate an HA helper group (light/switch/cover) via entity_id attr."""
-    hass.states.async_set(group_id, "on", {"entity_id": members})
-    async_expose_entity(hass, "conversation", group_id, True)
+) -> str:
+    """Simulate an HA helper group (registry platform ``group`` + entity_id).
+
+    Returns the registry entity id (may differ from ``group_id`` only if the
+    object id was already taken).
+    """
+    from homeassistant.helpers import entity_registry as er
+
+    registry = er.async_get(hass)
+    entry = registry.async_get(group_id)
+    if entry is None:
+        domain, object_id = group_id.split(".", 1)
+        entry = registry.async_get_or_create(
+            domain, "group", f"helper_{object_id}", suggested_object_id=object_id
+        )
+    hass.states.async_set(entry.entity_id, "on", {"entity_id": members})
+    async_expose_entity(hass, "conversation", entry.entity_id, True)
+    return entry.entity_id
 
 
 async def test_mf5_helper_light_group_direct_and_excluded(
@@ -1716,3 +1730,217 @@ async def test_mf5_helper_switch_and_cover_groups(
     )
     assert len(calls) == 1
     assert _entity_ids_from_call(calls[0]) == {members[0]}
+
+
+async def test_sf_known_group_unreadable_members_fail_closed(
+    hass: HomeAssistant,
+) -> None:
+    """Known helper groups without readable members deny the call."""
+    from homeassistant.helpers import entity_registry as er
+
+    for eid in ("light.a", "light.b"):
+        hass.states.async_set(eid, "off")
+        async_expose_entity(hass, "conversation", eid, True)
+
+    registry = er.async_get(hass)
+    group_entry = registry.async_get_or_create(
+        "light", "group", "unloaded", suggested_object_id="unloaded_group"
+    )
+    # Registry knows it is a group, but no state / entity_id attr → fail closed.
+    async_expose_entity(hass, "conversation", group_entry.entity_id, True)
+
+    yaml_text = f"""
+- name: target_unloaded
+  description: unloaded helper group
+  parameters:
+    type: object
+    properties: {{}}
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      entity_id:
+        - {group_entry.entity_id}
+        - light.a
+      exclude:
+        entity_id: light.b
+"""
+    tool = build_custom_tools(yaml_text)[0]
+    api = _mock_llm_api(hass, tool)
+    called = False
+
+    async def _capture(_call):
+        nonlocal called
+        called = True
+
+    hass.services.async_register("light", "turn_on", _capture)
+    try:
+        await tool.async_call(
+            hass,
+            llm.ToolInput(tool_name="target_unloaded", tool_args={}),
+            api.llm_context,
+        )
+        raise AssertionError("expected fail-closed for unreadable group")
+    except HomeAssistantError as err:
+        assert "cannot determine members" in str(err).lower()
+    assert called is False
+
+
+async def test_sf_scene_apply_requires_original_keys_exposed(
+    hass: HomeAssistant,
+) -> None:
+    """scene.apply denies when an original entities key is unexposed."""
+    for eid in ("light.a", "light.b"):
+        hass.states.async_set(eid, "off")
+        async_expose_entity(hass, "conversation", eid, True)
+    group_id = _helper_group_state(hass, "light.apply_group", ["light.a", "light.b"])
+    # Members exposed; the helper group itself is not.
+    async_expose_entity(hass, "conversation", group_id, False)
+
+    yaml_text = f"""
+- name: apply_group_scene
+  description: scene.apply with helper group key
+  parameters:
+    type: object
+    properties: {{}}
+  action:
+    type: service
+    service: scene.apply
+    data:
+      entities:
+        {group_id}:
+          state: "on"
+"""
+    tool = build_custom_tools(yaml_text)[0]
+    api = _mock_llm_api(hass, tool)
+    called = False
+
+    async def _capture(_call):
+        nonlocal called
+        called = True
+
+    hass.services.async_register("scene", "apply", _capture)
+    try:
+        await tool.async_call(
+            hass,
+            llm.ToolInput(tool_name="apply_group_scene", tool_args={}),
+            api.llm_context,
+        )
+        raise AssertionError("expected unexposed original-key denial")
+    except HomeAssistantError as err:
+        assert "not exposed" in str(err).lower()
+        assert group_id in str(err)
+    assert called is False
+
+
+async def test_sf_non_group_entity_id_attr_not_expanded(
+    hass: HomeAssistant,
+) -> None:
+    """Non-group entities with an entity_id attribute stay leaves under exclude."""
+    for eid in ("light.a", "light.b", "light.c"):
+        hass.states.async_set(eid, "off")
+        async_expose_entity(hass, "conversation", eid, True)
+    # media_player is not a helper/legacy group even with entity_id attr.
+    hass.states.async_set(
+        "media_player.room",
+        "playing",
+        {"entity_id": ["light.a", "light.b"]},
+    )
+    async_expose_entity(hass, "conversation", "media_player.room", True)
+
+    calls: list[Any] = []
+
+    async def _capture(call):
+        calls.append(call)
+
+    hass.services.async_register("light", "turn_on", _capture)
+    yaml_text = """
+- name: leave_media_player
+  description: non-group with entity_id attr
+  parameters:
+    type: object
+    properties: {}
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      entity_id:
+        - media_player.room
+        - light.c
+      exclude:
+        entity_id: light.a
+"""
+    tool = build_custom_tools(yaml_text)[0]
+    api = _mock_llm_api(hass, tool)
+    await tool.async_call(
+        hass,
+        llm.ToolInput(tool_name="leave_media_player", tool_args={}),
+        api.llm_context,
+    )
+    assert len(calls) == 1
+    # media_player.room is not expanded; light.a/b are not targeted via it.
+    assert _entity_ids_from_call(calls[0]) == {"media_player.room", "light.c"}
+
+
+def test_sf_exclude_whitespace_only_scalar_rejected() -> None:
+    """Whitespace-only exclude.entity_id scalars are rejected at config time."""
+    assert (
+        validate_custom_tools_option(
+            """
+- name: bad_ws_exclude
+  description: whitespace exclude
+  parameters: {type: object, properties: {}}
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      entity_id: light.a
+      exclude:
+        entity_id: " "
+"""
+        )
+        == "custom_tools_invalid"
+    )
+
+
+async def test_sf_templated_data_exclude_rejected_for_non_script(
+    hass: HomeAssistant,
+) -> None:
+    """Rendered data.exclude on non-script services is rejected at runtime."""
+    # Whole-data template: config-time only sees a string, so validation passes.
+    yaml_text = """
+- name: templated_data_exclude
+  description: exclude sneaks in via data template
+  parameters:
+    type: object
+    properties: {}
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      entity_id: light.a
+    data: "{{ {'exclude': {'entity_id': 'light.b'}, 'brightness': 10} }}"
+"""
+    assert validate_custom_tools_option(yaml_text) is None
+    hass.states.async_set("light.a", "off")
+    async_expose_entity(hass, "conversation", "light.a", True)
+    tool = build_custom_tools(yaml_text)[0]
+    api = _mock_llm_api(hass, tool)
+    called = False
+
+    async def _capture(_call):
+        nonlocal called
+        called = True
+
+    hass.services.async_register("light", "turn_on", _capture)
+    try:
+        await tool.async_call(
+            hass,
+            llm.ToolInput(tool_name="templated_data_exclude", tool_args={}),
+            api.llm_context,
+        )
+        raise AssertionError("expected rendered data.exclude rejection")
+    except HomeAssistantError as err:
+        assert "data.exclude" in str(err).lower()
+        assert "target.exclude" in str(err).lower()
+    assert called is False

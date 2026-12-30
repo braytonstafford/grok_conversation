@@ -42,6 +42,7 @@ from homeassistant.exceptions import (
     ServiceValidationError,
     TemplateError,
 )
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import group as group_helper
 from homeassistant.helpers import llm
 from homeassistant.helpers.target import (
@@ -598,6 +599,11 @@ def _validate_exclude_mapping(
                         "(comma-separated values are not allowed)."
                     )
         elif isinstance(value, str):
+            if not value.strip():
+                _raise(
+                    f"exclude.{key} must be a non-empty selector "
+                    "(null, empty string, and [] are not allowed)."
+                )
             if "," in value:
                 _raise(
                     f"exclude.{key} must be a single id "
@@ -795,13 +801,23 @@ def _merge_target_selectors(
     return combined
 
 
-def _direct_entity_id_members(
+def _is_helper_or_legacy_group(hass: HomeAssistant, entity_id: str) -> bool:
+    """True for legacy ``group.*`` and helper groups (registry platform ``group``)."""
+    entity_id = _normalize_entity_id(entity_id)
+    if not entity_id:
+        return False
+    if entity_id.startswith("group."):
+        return True
+    entry = er.async_get(hass).async_get(entity_id)
+    return entry is not None and entry.platform == "group"
+
+
+def _entity_id_attr_members(
     hass: HomeAssistant, entity_id: str
 ) -> list[str] | None:
     """Return ``entity_id`` attribute members when present as str/list of ids.
 
-    Used for helper groups (light/switch/cover/…), old-style ``group.*``, and
-    scene membership. Returns ``None`` when the attribute is absent.
+    Returns ``None`` when the state or attribute is absent/unreadable.
     """
     state = hass.states.get(entity_id)
     if state is None:
@@ -825,17 +841,31 @@ def _direct_entity_id_members(
     return members
 
 
+def _require_group_members(hass: HomeAssistant, entity_id: str) -> list[str]:
+    """Return members of a known helper/legacy group, or fail closed."""
+    members = _entity_id_attr_members(hass, entity_id)
+    if members is None:
+        raise HomeAssistantError(
+            f"Cannot determine members of group '{entity_id}' "
+            "(state missing or entity_id attribute unavailable); "
+            "refusing to continue."
+        )
+    return members
+
+
 def _expand_entity_id_attributes(
     hass: HomeAssistant,
     entity_ids: set[str],
     *,
     leave_domains: frozenset[str] = frozenset(),
 ) -> set[str]:
-    """Recursively expand entities that expose an ``entity_id`` list attribute.
+    """Recursively expand helper/legacy groups via their ``entity_id`` attribute.
 
+    Only ``group.*`` and entity-registry ``platform == \"group\"`` entities are
+    expanded — other entities that happen to expose ``entity_id`` stay leaves.
     Entities whose domain is in ``leave_domains`` (typically ``scene``) stay as
-    leaf targets for the service call; callers that need their members should
-    expand those separately. Cycles fail closed.
+    leaf targets for the service call. Known groups whose members cannot be
+    read fail closed. Cycles fail closed.
     """
     result: set[str] = set()
     visiting: set[str] = set()
@@ -854,9 +884,10 @@ def _expand_entity_id_attributes(
             return
         visiting.add(entity_id)
         domain = entity_id.split(".", 1)[0]
-        members = _direct_entity_id_members(hass, entity_id)
-        if members is not None and domain not in leave_domains:
-            for member in members:
+        if domain not in leave_domains and _is_helper_or_legacy_group(
+            hass, entity_id
+        ):
+            for member in _require_group_members(hass, entity_id):
                 _walk(member)
         else:
             result.add(entity_id)
@@ -875,7 +906,12 @@ def _expand_entity_id_attributes(
 def _controlled_members_including_groups(
     hass: HomeAssistant, entity_ids: set[str] | list[str]
 ) -> set[str]:
-    """Expand scene/group ``entity_id`` members recursively (for exclude checks)."""
+    """Expand scene and helper/legacy-group members recursively.
+
+    Scenes always expand their ``entity_id`` list when present. Helper and
+    legacy groups expand (fail closed when members cannot be read). Other
+    entities stay leaves even if they expose an ``entity_id`` attribute.
+    """
     members: set[str] = set()
     visiting: set[str] = set()
 
@@ -890,12 +926,19 @@ def _controlled_members_including_groups(
         if entity_id in members:
             return
         visiting.add(entity_id)
-        nested = _direct_entity_id_members(hass, entity_id)
-        if nested is None:
-            members.add(entity_id)
-        else:
-            for child in nested:
+        domain = entity_id.split(".", 1)[0]
+        if domain == "scene":
+            nested = _entity_id_attr_members(hass, entity_id)
+            if nested is None:
+                members.add(entity_id)
+            else:
+                for child in nested:
+                    _walk(child)
+        elif _is_helper_or_legacy_group(hass, entity_id):
+            for child in _require_group_members(hass, entity_id):
                 _walk(child)
+        else:
+            members.add(entity_id)
         visiting.remove(entity_id)
 
     for entity_id in entity_ids:
@@ -1346,6 +1389,13 @@ class CustomYamlTool(llm.Tool):
         )
         if not isinstance(data, dict):
             raise HomeAssistantError("Rendered action.data must be a mapping.")
+        # ``data.exclude`` is script-only; reject after template render too
+        # (config-time checks only see static mappings).
+        if domain != "script" and CONF_EXCLUDE in data:
+            raise HomeAssistantError(
+                "data.exclude is only allowed for script actions; "
+                "put exclusions under target.exclude."
+            )
         if target and not isinstance(target, dict):
             raise HomeAssistantError("Rendered action.target must be a mapping.")
         target_dict = target if isinstance(target, dict) else {}
@@ -1394,18 +1444,25 @@ class CustomYamlTool(llm.Tool):
         service_data = _strip_target_keys(dict(data))
 
         # scene.apply takes arbitrary entities in data.entities — expand nested
-        # groups, require Assist exposure, and respect exclusions.
+        # groups, require Assist exposure on both original keys and leaves, and
+        # respect exclusions.
         if domain == "scene" and service == "apply":
             raw_entities = service_data.get("entities")
             if isinstance(raw_entities, dict) and raw_entities:
+                original_ids = _normalize_entity_id_set(
+                    [key for key in raw_entities if isinstance(key, str)]
+                )
                 apply_ids = _controlled_members_including_groups(
-                    hass, list(raw_entities.keys())
+                    hass, original_ids
                 )
                 if apply_ids & excluded_ids:
                     raise HomeAssistantError(
                         "scene.apply entities include excluded entit(ies): "
                         + ", ".join(sorted(apply_ids & excluded_ids))
                     )
+                # Original keys (e.g. an unexposed helper group) must be
+                # exposed even when their expanded members are.
+                _ensure_entities_exposed(hass, original_ids, assistant)
                 _ensure_entities_exposed(hass, apply_ids, assistant)
 
         call_kwargs: dict[str, Any] = {
