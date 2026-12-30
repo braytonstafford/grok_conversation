@@ -167,11 +167,32 @@ def _chat_log_has_datetime_tool(chat_log: conversation.ChatLog) -> bool:
     return False
 
 
+def _resolve_get_exposed_entities() -> Any | None:
+    """Locate HA's Assist exposure helper across core versions.
+
+    * HA ≤2026.11: ``homeassistant.helpers.llm._get_exposed_entities``
+    * HA 2026.12+: ``homeassistant.components.homeassistant.llm.async_get_exposed_entities``
+      (``@callback`` sync function despite the ``async_`` prefix)
+    """
+    get_exposed = getattr(llm, "_get_exposed_entities", None)
+    if get_exposed is not None:
+        return get_exposed
+    try:
+        ha_llm = importlib.import_module(
+            "homeassistant.components.homeassistant.llm"
+        )
+    except ImportError:
+        return None
+    return getattr(ha_llm, "async_get_exposed_entities", None) or getattr(
+        ha_llm, "_get_exposed_entities", None
+    )
+
+
 def _assist_exposed_entities_signature(hass: Any, assistant: str | None) -> list[dict[str, str]]:
     """Sorted Assist exposure signature (ids + names, no live states)."""
     if not assistant:
         return []
-    get_exposed = getattr(llm, "_get_exposed_entities", None)
+    get_exposed = _resolve_get_exposed_entities()
     if get_exposed is None:
         return []
     try:

@@ -222,23 +222,33 @@ def stable_exposed_entities_signature(
 ) -> list[dict[str, str]]:
     """Build a sorted entity_id + names (+ areas) signature without states.
 
-    ``exposed_entities`` is the structure returned by HA's
-    ``llm._get_exposed_entities(..., include_state=False)``.
+    Accepts either HA shape:
+
+    * 2026.7 ``helpers.llm._get_exposed_entities`` — bucketed
+      ``{"entities": {...}, "script": {...}, "calendar": {...}}``
+    * 2026.12+ ``components.homeassistant.llm.async_get_exposed_entities`` —
+      flat ``{entity_id: {names, domain, areas}}`` (calendars/scripts omitted)
     """
     if not exposed_entities:
         return []
     rows: list[dict[str, str]] = []
-    for bucket in ("entities", "script", "calendar"):
-        for entity_id, info in (exposed_entities.get(bucket) or {}).items():
-            if not isinstance(info, dict):
-                continue
-            rows.append(
-                {
-                    "entity_id": str(entity_id),
-                    "names": str(info.get("names") or ""),
-                    "areas": str(info.get("areas") or ""),
-                }
-            )
+    # Prefer the classic bucketed shape when any known bucket key is present.
+    if any(key in exposed_entities for key in ("entities", "script", "calendar")):
+        items: list[tuple[Any, Any]] = []
+        for bucket in ("entities", "script", "calendar"):
+            items.extend((exposed_entities.get(bucket) or {}).items())
+    else:
+        items = list(exposed_entities.items())
+    for entity_id, info in items:
+        if not isinstance(info, dict):
+            continue
+        rows.append(
+            {
+                "entity_id": str(entity_id),
+                "names": str(info.get("names") or ""),
+                "areas": str(info.get("areas") or ""),
+            }
+        )
     rows.sort(key=lambda row: row["entity_id"])
     return rows
 

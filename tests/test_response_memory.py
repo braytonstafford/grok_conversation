@@ -1030,7 +1030,7 @@ def test_fingerprint_includes_exposure_and_extra_prompt() -> None:
     assert _fp(configured_prompt="p", model="m", exposed_entities=exp_a) != _fp(
         configured_prompt="p", model="m", exposed_entities=exp_b
     )
-    # State is not part of the signature helper input.
+    # State is not part of the signature helper input (HA 2026.7 bucketed shape).
     sig = stable_exposed_entities_signature(
         {
             "entities": {
@@ -1043,6 +1043,18 @@ def test_fingerprint_includes_exposure_and_extra_prompt() -> None:
     )
     assert [row["entity_id"] for row in sig] == ["light.hall", "light.kitchen"]
     assert "state" not in sig[0]
+    # HA 2026.12+ flat entity_id → info map.
+    sig_flat = stable_exposed_entities_signature(
+        {
+            "light.kitchen": {
+                "names": "Kitchen",
+                "domain": "light",
+                "areas": "Kitchen",
+            },
+            "light.hall": {"names": "Hall", "domain": "light"},
+        }
+    )
+    assert sig_flat == sig
 
 
 def test_memory_assistant_id_falls_back_when_context_missing() -> None:
@@ -1066,6 +1078,16 @@ def test_memory_assistant_id_falls_back_when_context_missing() -> None:
     no_context = MagicMock()
     no_context.llm_api = SimpleNamespace(llm_context=None)
     assert _memory_assistant_id(no_context) == "conversation"
+
+
+def test_resolve_get_exposed_entities_finds_ha_helper() -> None:
+    """Exposure fingerprint resolves helpers.llm or components.homeassistant.llm."""
+    from custom_components.grok_conversation.entity import (
+        _resolve_get_exposed_entities,
+    )
+
+    get_exposed = _resolve_get_exposed_entities()
+    assert callable(get_exposed)
 
 
 def test_chat_log_detects_namespaced_get_datetime() -> None:
@@ -1164,12 +1186,22 @@ async def test_response_memory_skips_ha_date_when_namespaced_datetime(
     assert "Current time is" not in combined
 
 
+@pytest.mark.parametrize(
+    ("change", "first_has_hall", "second_has_hall"),
+    [
+        pytest.param("add", False, True, id="add-exposed-entity"),
+        pytest.param("remove", True, False, id="remove-exposed-entity"),
+    ],
+)
 async def test_response_memory_exposure_change_resets_and_delivers_api_prompt(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
     mock_openai_client: MagicMock,
+    change: str,
+    first_has_hall: bool,
+    second_has_hall: bool,
 ) -> None:
-    """Adding an exposed entity resets the chain; new list reaches the model."""
+    """Adding/removing an exposed entity resets the chain; new list reaches the model."""
     from homeassistant.components.homeassistant.exposed_entities import (
         async_expose_entity,
     )
@@ -1187,7 +1219,7 @@ async def test_response_memory_exposure_change_resets_and_delivers_api_prompt(
     hass.states.async_set("light.kitchen", "off", {"friendly_name": "Kitchen"})
     hass.states.async_set("light.hall", "off", {"friendly_name": "Hall"})
     async_expose_entity(hass, "conversation", "light.kitchen", True)
-    async_expose_entity(hass, "conversation", "light.hall", False)
+    async_expose_entity(hass, "conversation", "light.hall", first_has_hall)
     await hass.async_block_till_done()
 
     entity = _conversation_entity(hass, mock_config_entry)
@@ -1200,7 +1232,7 @@ async def test_response_memory_exposure_change_resets_and_delivers_api_prompt(
         CONF_LLM_HASS_API: [llm.LLM_API_ASSIST],
         CONF_PROMPT: "You are helpful.",
     }
-    conv_id = "conv-mem-exposure"
+    conv_id = f"conv-mem-exposure-{change}"
 
     chat_log = ChatLog(hass=hass, conversation_id=conv_id)
     chat_log.async_add_user_content(conversation.UserContent(content="Hello"))
@@ -1219,10 +1251,14 @@ async def test_response_memory_exposure_change_resets_and_delivers_api_prompt(
     first = mock_openai_client.responses.create.await_args_list[0].kwargs
     assert first.get("previous_response_id") is None
     # HA's api_prompt dumps names/areas (not entity_ids).
-    assert "Kitchen" in (first.get("instructions") or "")
-    assert "Hall" not in (first.get("instructions") or "")
+    first_instructions = first.get("instructions") or ""
+    assert "Kitchen" in first_instructions
+    if first_has_hall:
+        assert "Hall" in first_instructions
+    else:
+        assert "Hall" not in first_instructions
 
-    async_expose_entity(hass, "conversation", "light.hall", True)
+    async_expose_entity(hass, "conversation", "light.hall", second_has_hall)
     await hass.async_block_till_done()
 
     chat_log2 = ChatLog(hass=hass, conversation_id=conv_id)
@@ -1246,7 +1282,10 @@ async def test_response_memory_exposure_change_resets_and_delivers_api_prompt(
     assert second.get("previous_response_id") is None
     instructions = second.get("instructions") or ""
     assert "Kitchen" in instructions
-    assert "Hall" in instructions
+    if second_has_hall:
+        assert "Hall" in instructions
+    else:
+        assert "Hall" not in instructions
 
 
 async def test_response_memory_state_only_change_keeps_chain(
