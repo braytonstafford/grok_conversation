@@ -13,7 +13,7 @@ from homeassistant.components.conversation.chat_log import ChatLog
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import llm
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from ha_testing import MockConfigEntry
 
 from custom_components.grok_conversation.api_helpers import (
     async_chat_completion,

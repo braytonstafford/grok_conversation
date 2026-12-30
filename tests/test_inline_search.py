@@ -14,7 +14,7 @@ from homeassistant.components.conversation.chat_log import ChatLog
 from homeassistant.const import CONF_API_KEY
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import llm
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from ha_testing import MockConfigEntry
 
 from custom_components.grok_conversation.api_helpers import (
     chat_messages_to_responses_input,
