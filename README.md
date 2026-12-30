@@ -30,7 +30,7 @@ Replace Piper / speech-to-phrase with Grok cloud quality while keeping your Sate
 | Feature | Description |
 | --- | --- |
 | **Assist / LLM tools** | Control exposed HA entities via the standard LLM HASS API |
-| **AI Task** | `ai_task.generate_data` (structured JSON + image/PDF/document attachments), `ai_task.generate_image` (optional reference attachments → Imagine edits), and `ai_task.evaluate` when Home Assistant exposes it (noul/choice/score probabilities via the same structured-output path; no-op feature on HA 2026.7/2026.10) |
+| **AI Task** | `ai_task.generate_data` (structured JSON + image/PDF/document attachments), `ai_task.generate_image` (optional reference attachments → Imagine edits), and `ai_task.evaluate` when Home Assistant exposes it (noul/choice/score probabilities via the same structured-output path; available on HA 2026.11+, no-op on HA 2026.7/2026.10) |
 | **xAI TTS** | 25+ expressive voices (Eve, Ara, Rex, Luna, …), speed, languages; Assist streaming via documented WebSocket TTS with POST fallback |
 | **xAI STT** | Multilingual transcription (25+ languages), PCM/WAV from Assist satellites |
 | **Voice API check** | Probes the key for Voice access at setup; warns if chat-only |
@@ -213,7 +213,7 @@ The config flow **aborts** if you try to add a second parent with the same API k
 | Conversation subentry | Custom tools (YAML) | Opt-in YAML tools (service/script/template) beside Assist tools; empty = off |
 | Conversation subentry | Search filters (optional) | Web domains (max 5); X handles (max 20) + `from_date`/`to_date` |
 | Conversation subentry | Interaction mode | tools / pipeline / chat_only |
-| AI Task subentry | Name, chat model, image model | `ai_task.generate_image` / `ai_task.evaluate` (when HA supports EVALUATE); use `grok-imagine-image-2.0` for reference edits |
+| AI Task subentry | Name, chat model, image model | `ai_task.generate_image` / `ai_task.evaluate` (HA 2026.11+ when EVALUATE is exposed); use `grok-imagine-image-2.0` for reference edits |
 | Sensors | Usage | Total / prompt / completion / **cached prompt** tokens, request count, estimated cost |
 
 ---
@@ -315,11 +315,22 @@ custom_components/grok_conversation/
 
 CI: Hassfest + Marketplace (hacs/action) validation + pytest on push/PR/nightly.
 
+Pytest matrix:
+
+| Job | HA target | Test plugin |
+| --- | --- | --- |
+| `latest` | 2026.12.4 (`openai==3.26.0`) | official [`pytest-homeassistant`](https://pypi.org/project/pytest-homeassistant/) |
+| `ha-2026.7` | 2026.7.0 (minimum / `hacs.json`) | [`pytest-homeassistant-custom-component`](https://pypi.org/project/pytest-homeassistant-custom-component/) |
+
+Do not install both plugins in one environment — they supply overlapping fixtures. Shared helpers import `MockConfigEntry` via `tests/ha_testing.py` so either plugin works. Dependency bumps are proposed by Dependabot (grouped pip + GitHub Actions); they are not auto-merged.
+
 ---
 
 ## Version
 
-**Unreleased** — Custom YAML tools hardenings (#80): enforce declared parameter constraints (`enum`, min/max, length, pattern, `additionalProperties: false`, nested `items`/`properties`, inferred types, reject NaN/Inf; compile patterns at config time) before any service call; require Assist exposure for `service: script.<name>` the same as `type: script`; honor `target.exclude` only (preserve `data.exclude` for scripts), reject unknown/null/empty exclude keys, normalize entity ids, expand excluded groups and deny scenes that still reach excluded members; combine (never silently overwrite) colliding target/data selectors; check `scene.apply` `data.entities` exposure; in **Chat Only** mode attach only `type: template` tools.
+**Unreleased** — Custom YAML tools hardenings (#80): enforce declared parameter constraints (`enum`, min/max, length, pattern, `additionalProperties: false`, nested `items`/`properties`, inferred types, reject NaN/Inf; compile patterns at config time) before any service call — previously accepted nested schema keys such as `uniqueItems` / `examples` or schema-valued `additionalProperties` now invalidate the saved YAML at load (fail-safe). Require Assist exposure for `service: script.<name>` the same as `type: script`; honor `target.exclude` only (`data.exclude` is script-only passthrough; rejected for other domains), reject unknown/null/empty exclude selector values, normalize entity ids, recursively expand helper groups (light/switch/cover/…) and old-style groups via the `entity_id` attribute for includes, excludes, and scene members (deny when a scene would still reach an excluded entity); combine colliding target/data selectors; check `scene.apply` `data.entities` exposure; in **Chat Only** mode attach only `type: template` tools.
+
+**Unreleased** — CI latest leg moves to Home Assistant 2026.12.4 with official `pytest-homeassistant` 2026.12.4 (pins match HA package constraints, including `openai==3.26.0`). Keep the `ha-2026.7` PHACC leg. Dual-plugin-safe test imports (detect via importlib; fail if both plugins are installed); AI Task evaluate tests require real HA types on the latest leg (`GROK_REQUIRE_EVALUATE_TYPES`). Pytest installs against each HA version’s `package_constraints.txt` and asserts the expected HA version. Tests use a writable `hass_tmp_config_dir` so HA 2026.12 TTS cache init can create its `tts/` folder. Grouped Dependabot for pip + GitHub Actions (no auto-merge; PHACC ignored so the min leg stays on 2026.7).
 
 **1.12.1** (2026-12-26) — Marketplace readiness for Home Assistant 2026.11+: README Marketplace wording and official install badge (with `ha-marketplace:exclude` markers for GitHub-only badge/install steps); `categories` and `connectivity` in the manifest; local `brand/` icons; drop undocumented `render_readme` from `hacs.json`; rename the HACS validation workflow to Marketplace Validation.
 

@@ -1,0 +1,57 @@
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      # Keep ha-2026.7 on PHACC 0.13.344 / HA 2026.7.0; bump that pin manually.
+      - dependency-name: pytest-homeassistant-custom-component
+    groups:
+      # HA test plugin + pins that must move with a HA version bump.
+      ha-test-stack:
+        patterns:
+          - "pytest-homeassistant"
+          - "openai"
+          - "habluetooth"
+          - "ha-ffmpeg"
+          - "hassil"
+          - "home-assistant-intents"
+          - "gazetteer-matcher"
+          - "mutagen"
+          - "PyTurboJPEG"
+          - "beautifulsoup4"
+          - "lxml"
+          - "xmltodict"
+          - "jsonpath-python"
+          - "pytest-timeout"
+          - "voluptuous-openapi"
+      other-python:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "pytest-homeassistant"
+          - "pytest-homeassistant-custom-component"
+          - "openai"
+          - "habluetooth"
+          - "ha-ffmpeg"
+          - "hassil"
+          - "home-assistant-intents"
+          - "gazetteer-matcher"
+          - "mutagen"
+          - "PyTurboJPEG"
+          - "beautifulsoup4"
+          - "lxml"
+          - "xmltodict"
+          - "jsonpath-python"
+          - "pytest-timeout"
+          - "voluptuous-openapi"
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns:
+          - "*"

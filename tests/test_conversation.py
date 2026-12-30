@@ -13,7 +13,7 @@ from homeassistant.components.conversation.chat_log import ChatLog
 from homeassistant.const import CONF_LLM_HASS_API
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import llm
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from ha_testing import MockConfigEntry
 
 from custom_components.grok_conversation.const import (
     CONF_CHAT_MODEL,
