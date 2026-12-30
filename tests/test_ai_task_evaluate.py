@@ -13,7 +13,6 @@ from homeassistant.components.ai_task.const import DATA_COMPONENT
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.grok_conversation.ai_task import (
     GrokAITaskEntity,
@@ -22,6 +21,19 @@ from custom_components.grok_conversation.ai_task import (
     parse_evaluation_response,
 )
 from custom_components.grok_conversation.entity import format_structured_output
+from tests.ha_testing import MockConfigEntry
+
+_HAS_EVALUATE = getattr(ai_task.AITaskEntityFeature, "EVALUATE", None) is not None
+_HAS_EVALUATION_TYPES = all(
+    hasattr(ai_task, name)
+    for name in (
+        "NoulAnswer",
+        "ChoiceAnswer",
+        "ScoreAnswer",
+        "EvaluationTask",
+        "EvaluationTaskResult",
+    )
+)
 
 
 def _ai_task_entity(hass: HomeAssistant, entry: MockConfigEntry) -> GrokAITaskEntity:
@@ -87,9 +99,22 @@ class _EvaluationTask:
     attachments: list | None = None
 
 
+def _evaluation_task(**kwargs: Any) -> Any:
+    """Build EvaluationTask from real HA types when available."""
+    cls = getattr(ai_task, "EvaluationTask", _EvaluationTask)
+    return cls(**kwargs)
+
+
 @pytest.fixture
 def stub_evaluation_types(monkeypatch: pytest.MonkeyPatch):
-    """Install Evaluation* types when the installed HA build lacks them."""
+    """Install Evaluation* types when the installed HA build lacks them.
+
+    On HA 2026.11+ (latest CI leg) the real types are already present — leave
+    them alone so evaluate tests exercise core, not stubs.
+    """
+    if _HAS_EVALUATION_TYPES and _HAS_EVALUATE:
+        return
+
     monkeypatch.setattr(ai_task, "NoulAnswer", _NoulAnswer, raising=False)
     monkeypatch.setattr(ai_task, "ChoiceAnswer", _ChoiceAnswer, raising=False)
     monkeypatch.setattr(ai_task, "ScoreAnswer", _ScoreAnswer, raising=False)
@@ -141,7 +166,7 @@ def test_build_evaluation_structure_converts_to_json_schema() -> None:
 
 def test_build_evaluation_instructions_includes_state_and_questions() -> None:
     """Instructions embed state text and each question."""
-    task = _EvaluationTask(
+    task = _evaluation_task(
         name="Delivery check",
         state="Package left at the door.",
         questions={
@@ -198,6 +223,10 @@ def test_parse_evaluation_response_builds_typed_answers(
     assert answers["location"].probabilities == {"door": 0.8, "other": 0.2}
     assert answers["attention"].score == pytest.approx(1.1)
     assert answers["attention"].probabilities == [0.1, 0.7, 0.2]
+    if _HAS_EVALUATION_TYPES:
+        assert isinstance(answers["delivered"], ai_task.NoulAnswer)
+        assert isinstance(answers["location"], ai_task.ChoiceAnswer)
+        assert isinstance(answers["attention"], ai_task.ScoreAnswer)
 
 
 @pytest.mark.parametrize(
@@ -286,12 +315,15 @@ def test_parse_evaluation_response_wraps_malformed_fields(
         parse_evaluation_response({"delivered": {"noul": "nope"}}, questions)
 
 
+@pytest.mark.skipif(
+    _HAS_EVALUATE,
+    reason="EVALUATE is present on this HA build",
+)
 async def test_entity_loads_without_evaluate_feature(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
 ) -> None:
     """Entity loads on HA builds that lack EVALUATE (2026.7 / 2026.10)."""
-    # Current CI targets do not ship EVALUATE yet — confirm we still set up.
     assert getattr(ai_task.AITaskEntityFeature, "EVALUATE", None) is None
 
     entity = _ai_task_entity(hass, mock_config_entry)
@@ -300,6 +332,21 @@ async def test_entity_loads_without_evaluate_feature(
     # GENERATE_DATA is always present; EVALUATE must not be advertised.
     assert features & int(ai_task.AITaskEntityFeature.GENERATE_DATA)
     assert features & 8 == 0  # EVALUATE bit from newer HA
+
+
+@pytest.mark.skipif(
+    not _HAS_EVALUATE,
+    reason="EVALUATE not present on this HA build",
+)
+async def test_entity_advertises_evaluate_feature(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Entity advertises EVALUATE when Home Assistant exposes the flag."""
+    entity = _ai_task_entity(hass, mock_config_entry)
+    features = int(entity.supported_features)
+    assert features & int(ai_task.AITaskEntityFeature.GENERATE_DATA)
+    assert features & int(ai_task.AITaskEntityFeature.EVALUATE)
 
 
 async def test_async_evaluate_uses_structured_output_path(
@@ -317,13 +364,13 @@ async def test_async_evaluate_uses_structured_output_path(
     )
 
     entity = _ai_task_entity(hass, mock_config_entry)
-    # Recompute features with the stubbed EVALUATE flag.
     evaluate = getattr(ai_task.AITaskEntityFeature, "EVALUATE")
+    # On older HA the stub fixture added EVALUATE; ensure the entity advertises it.
     entity._attr_supported_features = (
         ai_task.AITaskEntityFeature.GENERATE_DATA | evaluate
     )
 
-    task = _EvaluationTask(
+    task = _evaluation_task(
         name="Delivery check",
         state="Left at the front door.",
         questions={
@@ -339,6 +386,9 @@ async def test_async_evaluate_uses_structured_output_path(
 
     assert result.answers["delivered"].noul == pytest.approx(0.88)
     assert result.answers["location"].choice == "door"
+    if _HAS_EVALUATION_TYPES:
+        assert isinstance(result, ai_task.EvaluationTaskResult)
+        assert isinstance(result.answers["delivered"], ai_task.NoulAnswer)
     call_kwargs = mock_openai_client.chat.completions.create.call_args.kwargs
     assert call_kwargs["response_format"]["type"] == "json_schema"
     assert call_kwargs["response_format"]["json_schema"]["strict"] is True
@@ -347,6 +397,10 @@ async def test_async_evaluate_uses_structured_output_path(
     assert "location" in schema["properties"]
 
 
+@pytest.mark.skipif(
+    _HAS_EVALUATE,
+    reason="EVALUATE is present on this HA build",
+)
 async def test_async_evaluate_raises_when_feature_absent(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,

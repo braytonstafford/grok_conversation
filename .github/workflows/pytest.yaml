@@ -35,6 +35,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
+          # HA 2026.12.4 / pytest-homeassistant require Python >=3.14.2.
           python-version: "3.14"
           allow-prereleases: true
           cache: pip
@@ -55,4 +56,6 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}
         run: |
-          pytest tests/ -v --asyncio-mode=auto --timeout=60
+          # -p no:respx: official pytest-homeassistant needs HA's httpx alias
+          # installed before the respx pytest plugin loads (PHACC is unaffected).
+          pytest tests/ -v --asyncio-mode=auto --timeout=60 -p no:respx

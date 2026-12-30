@@ -16,7 +16,7 @@ from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from tests.ha_testing import MockConfigEntry
 
 from custom_components.grok_conversation import (
     _DEPRECATED_FIELD_WARNED,

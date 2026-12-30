@@ -12,7 +12,7 @@ from homeassistant.components import conversation
 from homeassistant.components.conversation.chat_log import ChatLog
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from tests.ha_testing import MockConfigEntry
 
 from custom_components.grok_conversation.api_helpers import (
     content_parts_to_responses,
