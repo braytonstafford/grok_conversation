@@ -53,6 +53,7 @@ from homeassistant.helpers.target import (
 from homeassistant.helpers.template import Template
 
 from .const import DOMAIN, LOGGER
+from .log_privacy import exception_log_meta
 
 try:
     import probatio
@@ -1375,7 +1376,17 @@ class CustomYamlTool(llm.Tool):
         except HomeAssistantError:
             raise
         except Exception as err:  # noqa: BLE001
-            LOGGER.exception("Custom tool %s failed: %s", self.name, err)
+            LOGGER.error(
+                "Custom tool %s failed: %s",
+                self.name,
+                exception_log_meta(err),
+            )
+            LOGGER.debug(
+                "Custom tool %s failed detail: %s",
+                self.name,
+                err,
+                exc_info=True,
+            )
             raise HomeAssistantError(f"Custom tool failed: {err}") from err
 
     async def _run_template(
@@ -1566,7 +1577,10 @@ def build_custom_tools(raw: str | None) -> list[CustomYamlTool]:
     try:
         definitions = parse_custom_tools_yaml(raw)
     except CustomToolsValidationError as err:
-        LOGGER.warning("Ignoring invalid custom tools YAML: %s", err.message)
+        LOGGER.warning(
+            "Ignoring invalid custom tools YAML: %s", type(err).__name__
+        )
+        LOGGER.debug("Ignoring invalid custom tools YAML detail: %s", err.message)
         return []
     return [CustomYamlTool(defn) for defn in definitions]
 

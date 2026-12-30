@@ -46,6 +46,7 @@ from homeassistant.helpers.template import Template
 import homeassistant.util.dt as dt_util
 
 from .const import CONF_PAYLOAD_TEMPLATE, DOMAIN, EVENT_AUTOMATION_REGISTERED
+from .log_privacy import exception_log_meta
 from .exceptions import (
     CallServiceError,
     EntityNotExposed,
@@ -273,7 +274,10 @@ class NativeFunctionExecutor(FunctionExecutor):
             )
             return {"success": True}
         except HomeAssistantError as e:
-            _LOGGER.error(e)
+            _LOGGER.error(
+                "Service call failed: %s", exception_log_meta(e)
+            )
+            _LOGGER.debug("Service call failed detail: %s", e)
             return {"error": str(e)}
 
     async def execute_service(

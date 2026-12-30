@@ -1442,13 +1442,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: OpenAIConfigEntry) -> bo
         session, entry.data[CONF_API_KEY]
     )
     if voice_ok:
-        LOGGER.info("xAI Voice API OK: %s", voice_detail)
+        LOGGER.info("xAI Voice API OK")
+        LOGGER.debug("xAI Voice API OK detail: %s", voice_detail)
     else:
         LOGGER.warning(
             "xAI Voice API not available for this key — TTS/STT engines "
-            "may fail until voice is enabled on the key. Detail: %s",
-            voice_detail,
+            "may fail until voice is enabled on the key"
         )
+        LOGGER.debug("xAI Voice API probe detail: %s", voice_detail)
 
     from .response_memory import ResponseMemoryStore
 

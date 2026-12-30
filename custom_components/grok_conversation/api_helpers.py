@@ -45,6 +45,7 @@ def is_xai_auth_error(err: BaseException) -> bool:
     lowered = " ".join(pieces).lower()
     return "incorrect api key" in lowered or "invalid api key" in lowered
 
+from .log_privacy import exception_log_meta
 from .const import (
     CODE_INTERPRETER_USD_PER_CALL,
     CONF_SEARCH_ALLOWED_DOMAINS,
@@ -190,7 +191,11 @@ async def async_list_chat_models(client: openai.AsyncClient) -> list[str]:
             return models
         LOGGER.warning("xAI models list returned no chat models; using fallbacks")
     except Exception as err:  # noqa: BLE001
-        LOGGER.warning("Could not list xAI models (%s); using fallbacks", err)
+        LOGGER.warning(
+            "Could not list xAI models (%s); using fallbacks",
+            exception_log_meta(err),
+        )
+        LOGGER.debug("Could not list xAI models detail: %s", err)
 
     return filter_chat_model_ids(list(_FALLBACK_CHAT_MODELS))
 
@@ -1384,7 +1389,11 @@ async def async_responses_completion(
             prompt_cache_key=prompt_cache_key,
         )
     except Exception as err:  # noqa: BLE001 - surface as OpenAIError-compatible
-        LOGGER.warning("Responses API failed (%s); caller may fall back", err)
+        LOGGER.warning(
+            "Responses API failed (%s); caller may fall back",
+            exception_log_meta(err),
+        )
+        LOGGER.debug("Responses API failed detail: %s", err)
         raise
 
     text = extract_responses_text(response)
