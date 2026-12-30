@@ -391,6 +391,9 @@ def _mock_llm_api_multi(
             device_id=None,
         ),
         tools=list(tools),
+        # Match real Assist APIs so structured-output conversion can serialize
+        # selectors when structure + tools share a chat log (#83).
+        custom_serializer=llm.selector_serializer,
     )
 
 

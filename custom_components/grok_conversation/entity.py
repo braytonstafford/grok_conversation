@@ -1642,6 +1642,11 @@ class GrokBaseLLMEntity(Entity):
             if service == "ai_task"
             else RECOMMENDED_MAX_TOKENS
         )
+        # Keep the structured-output text.format payload separate from the
+        # model's reply string. The loop used to rebind ``text`` to the reply
+        # (#83), so follow-up rounds after a tool call either omitted the
+        # schema (empty reply) or sent a plain string as ``text``.
+        text_format = text
         working_messages = messages
         if working_messages is None:
             request_messages = self._messages_from_chat_log(
@@ -1744,9 +1749,11 @@ class GrokBaseLLMEntity(Entity):
         async def _create_responses_once() -> Any:
             """One responses.create; shared by the loop and the memory retry."""
             use_tools = tools
-            use_text = text if previous_response_id is None or not tools else text
+            # Always resend text.format on every round when structured output
+            # was requested — including post-tool follow-ups (#83).
+            use_text = text_format
             if (
-                text is not None
+                text_format is not None
                 and chat_log.content
                 and getattr(chat_log.content[-1], "role", None) == "tool_result"
             ):
