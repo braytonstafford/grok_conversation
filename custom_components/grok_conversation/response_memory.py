@@ -192,6 +192,13 @@ def format_volatile_chain_payload(parts: Sequence[str | None]) -> str | None:
     return f"{_VOLATILE_CHAIN_PREAMBLE}\n{body}"
 
 
+def labeled_volatile_section(label: str, body: str | None) -> str | None:
+    """Prefix a chained-turn section so updates stay distinguishable."""
+    if not body or not str(body).strip():
+        return None
+    return f"{label}\n{str(body).strip()}"
+
+
 def volatile_context_input_item(payload: str) -> dict[str, str]:
     """Build a Responses ``input`` system message for chained volatile context."""
     return {"role": "system", "content": payload}
@@ -208,6 +215,32 @@ def normalize_llm_api_ids(value: Any) -> list[str]:
         return sorted({str(item).strip() for item in value if str(item).strip()})
     text = str(value).strip()
     return [text] if text else []
+
+
+def stable_exposed_entities_signature(
+    exposed_entities: dict[str, Any] | None,
+) -> list[dict[str, str]]:
+    """Build a sorted entity_id + names (+ areas) signature without states.
+
+    ``exposed_entities`` is the structure returned by HA's
+    ``llm._get_exposed_entities(..., include_state=False)``.
+    """
+    if not exposed_entities:
+        return []
+    rows: list[dict[str, str]] = []
+    for bucket in ("entities", "script", "calendar"):
+        for entity_id, info in (exposed_entities.get(bucket) or {}).items():
+            if not isinstance(info, dict):
+                continue
+            rows.append(
+                {
+                    "entity_id": str(entity_id),
+                    "names": str(info.get("names") or ""),
+                    "areas": str(info.get("areas") or ""),
+                }
+            )
+    rows.sort(key=lambda row: row["entity_id"])
+    return rows
 
 
 def _tool_signature(tools: list[dict[str, Any]] | None) -> list[Any]:
@@ -239,12 +272,17 @@ def responses_memory_fingerprint(
     location_context: str | None = None,
     voice_optimized: bool | None = None,
     send_user_name: bool | None = None,
+    exposed_entities: Sequence[dict[str, str]] | None = None,
+    extra_system_prompt: str | None = None,
 ) -> str:
     """Hash raw configuration inputs that should invalidate the memory chain.
 
-    Does **not** hash rendered system instructions. Volatile home/time/date
-    and pre-search briefs are built separately and delivered as a system
-    input item on chained turns, so they never participate in this hash.
+    Does **not** hash rendered system instructions or live entity states.
+    Exposed entity ids/names (not states), the raw configured prompt template,
+    and the caller ``extra_system_prompt`` are included so exposure or
+    restriction changes start a new chain. Volatile home/time/date, rendered
+    Jinja output, and the current HA API prompt are delivered separately as a
+    system input item on chained turns.
     """
     payload: dict[str, Any] = {
         "model": (model or "").strip(),
@@ -256,6 +294,10 @@ def responses_memory_fingerprint(
         "location_context": (location_context or "").strip(),
         "voice_optimized": bool(voice_optimized) if voice_optimized is not None else None,
         "send_user_name": bool(send_user_name) if send_user_name is not None else None,
+        "exposed_entities": list(exposed_entities) if exposed_entities is not None else [],
+        "extra_system_prompt": (
+            extra_system_prompt if extra_system_prompt is not None else ""
+        ),
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()

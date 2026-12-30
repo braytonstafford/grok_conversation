@@ -11,7 +11,7 @@ from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.const import CONF_LLM_HASS_API, MATCH_ALL
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import intent, llm
+from homeassistant.helpers import intent, llm, template
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 
@@ -354,6 +354,39 @@ class OpenAIConversationEntity(
         ]
         return "\n".join(parts)
 
+    def _render_configured_prompt(
+        self,
+        user_input: conversation.ConversationInput,
+        options: dict[str, Any],
+        *,
+        llm_context: llm.LLMContext,
+    ) -> str:
+        """Render the configured Jinja prompt the same way HA's chat log does.
+
+        Used so chained memory turns can deliver the current rendered output
+        without parsing the joined system prompt (#85 SF1).
+        """
+        prompt = options.get(CONF_PROMPT) or llm.DEFAULT_INSTRUCTIONS_PROMPT
+        user_name: str | None = None
+        context = user_input.context
+        user_id = getattr(context, "user_id", None) if context else None
+        if user_id and self.hass.auth:
+            user = self.hass.auth.async_get_user(user_id)
+            if user and user.name:
+                user_name = user.name
+        try:
+            return template.Template(str(prompt), self.hass).async_render(
+                {
+                    "ha_name": self.hass.config.location_name,
+                    "user_name": user_name,
+                    "llm_context": llm_context,
+                },
+                parse_result=False,
+            )
+        except Exception as err:  # noqa: BLE001
+            LOGGER.warning("Error rendering configured prompt for memory: %s", err)
+            return str(prompt)
+
     def _resolve_user_name(
         self, user_input: conversation.ConversationInput
     ) -> str | None:
@@ -547,6 +580,9 @@ class OpenAIConversationEntity(
         memory_presearch_brief: str | None = None
 
         llm_context = user_input.as_llm_context(DOMAIN)
+        rendered_user_prompt = self._render_configured_prompt(
+            user_input, options, llm_context=llm_context
+        )
         try:
             await chat_log.async_provide_llm_data(
                 llm_context,
@@ -557,6 +593,10 @@ class OpenAIConversationEntity(
         except conversation.ConverseError as err:
             LOGGER.error("ConverseError in async_provide_llm_data: %s", err)
             return err.as_conversation_result()
+
+        memory_api_prompt = (
+            getattr(chat_log.llm_api, "api_prompt", None) if chat_log.llm_api else None
+        )
 
         # Opt-in custom YAML tools sit beside Assist tools on the same llm_api
         # so streaming / search / CI / response memory all see them. Chat-only
@@ -657,6 +697,15 @@ class OpenAIConversationEntity(
                     ),
                     memory_presearch_brief=(
                         memory_presearch_brief if response_memory else None
+                    ),
+                    memory_api_prompt=(
+                        memory_api_prompt if response_memory else None
+                    ),
+                    memory_extra_system_prompt=(
+                        user_extra if response_memory else None
+                    ),
+                    memory_rendered_user_prompt=(
+                        rendered_user_prompt if response_memory else None
                     ),
                 )
             except HomeAssistantError:
@@ -863,6 +912,15 @@ class OpenAIConversationEntity(
                 ),
                 memory_presearch_brief=(
                     memory_presearch_brief if response_memory else None
+                ),
+                memory_api_prompt=(
+                    memory_api_prompt if response_memory else None
+                ),
+                memory_extra_system_prompt=(
+                    user_extra if response_memory else None
+                ),
+                memory_rendered_user_prompt=(
+                    rendered_user_prompt if response_memory else None
                 ),
             )
         except HomeAssistantError:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import openai
@@ -311,6 +312,9 @@ def _memory_options(updates: dict | None = None) -> dict:
 def _entity_fp(
     model: str = "grok-4.3-latest",
     option_overrides: dict | None = None,
+    *,
+    exposed_entities: list[dict[str, str]] | None = None,
+    extra_system_prompt: str | None = "",
 ) -> str:
     """Match entity fingerprint construction for unit tests that seed the store."""
     from custom_components.grok_conversation.const import (
@@ -347,6 +351,8 @@ def _entity_fp(
         send_user_name=opts.get(
             CONF_SEND_USER_NAME, RECOMMENDED_SEND_USER_NAME
         ),
+        exposed_entities=exposed_entities if exposed_entities is not None else [],
+        extra_system_prompt=extra_system_prompt or "",
     )
 
 
@@ -997,6 +1003,445 @@ async def test_response_memory_e2e_survives_real_ha_prompt(
             f"Today's date is {now2.strftime('%Y-%m-%d')}."
         )
         assert ha_time_2 in combined
+
+
+def test_fingerprint_includes_exposure_and_extra_prompt() -> None:
+    """Assist exposure ids/names and caller extras participate in the hash."""
+    from custom_components.grok_conversation.response_memory import (
+        stable_exposed_entities_signature,
+    )
+
+    base = _fp(configured_prompt="p", model="m")
+    with_extra = _fp(
+        configured_prompt="p", model="m", extra_system_prompt="Do not control devices."
+    )
+    assert base != with_extra
+    assert _fp(
+        configured_prompt="p",
+        model="m",
+        extra_system_prompt="Do not control devices.",
+    ) != _fp(
+        configured_prompt="p",
+        model="m",
+        extra_system_prompt="Only control lights.",
+    )
+    exp_a = [{"entity_id": "light.a", "names": "A", "areas": ""}]
+    exp_b = [{"entity_id": "light.b", "names": "B", "areas": ""}]
+    assert _fp(configured_prompt="p", model="m", exposed_entities=exp_a) != _fp(
+        configured_prompt="p", model="m", exposed_entities=exp_b
+    )
+    # State is not part of the signature helper input.
+    sig = stable_exposed_entities_signature(
+        {
+            "entities": {
+                "light.kitchen": {"names": "Kitchen", "domain": "light", "areas": "Kitchen"},
+                "light.hall": {"names": "Hall", "domain": "light"},
+            },
+            "script": {},
+            "calendar": {},
+        }
+    )
+    assert [row["entity_id"] for row in sig] == ["light.hall", "light.kitchen"]
+    assert "state" not in sig[0]
+
+
+def test_chat_log_detects_namespaced_get_datetime() -> None:
+    """HA 2026.10 ``llm__GetDateTime`` counts as GetDateTime (#85 SF2)."""
+    from custom_components.grok_conversation.entity import (
+        _chat_log_has_datetime_tool,
+    )
+
+    bare = MagicMock()
+    bare.llm_api = MagicMock()
+    bare.llm_api.tools = [SimpleNamespace(name="GetDateTime")]
+    assert _chat_log_has_datetime_tool(bare)
+
+    namespaced = MagicMock()
+    namespaced.llm_api = MagicMock()
+    namespaced.llm_api.tools = [SimpleNamespace(name="llm__GetDateTime")]
+    assert _chat_log_has_datetime_tool(namespaced)
+
+    wrapped = MagicMock()
+    wrapped.llm_api = MagicMock()
+    inner = SimpleNamespace(name="GetDateTime")
+    outer = SimpleNamespace(name="llm__GetDateTime", tool=inner, namespace="llm")
+    wrapped.llm_api.tools = [outer]
+    assert _chat_log_has_datetime_tool(wrapped)
+
+    missing = MagicMock()
+    missing.llm_api = MagicMock()
+    missing.llm_api.tools = [SimpleNamespace(name="GetLiveContext")]
+    assert not _chat_log_has_datetime_tool(missing)
+
+
+async def test_response_memory_skips_ha_date_when_namespaced_datetime(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Namespaced GetDateTime suppresses the HA-style date line on chain."""
+    entity = _conversation_entity(hass, mock_config_entry)
+    opts = _memory_options()
+
+    mock_openai_client.responses.create = AsyncMock(
+        side_effect=[
+            _responses_payload(text="First.", response_id="resp_dt1"),
+            _responses_payload(text="Second.", response_id="resp_dt2"),
+        ]
+    )
+
+    chat_log = ChatLog(hass=hass, conversation_id="conv-mem-dt")
+    chat_log.async_add_user_content(conversation.UserContent(content="Hello"))
+    chat_log.llm_api = SimpleNamespace(
+        api_prompt="",
+        tools=[SimpleNamespace(name="llm__GetDateTime")],
+        llm_context=SimpleNamespace(assistant=None),
+        custom_serializer=None,
+    )
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log,
+        model="grok-4.3-latest",
+        options=opts,
+        messages=[
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Hello"},
+        ],
+        agent_id=entity.entity_id,
+        service="conversation",
+        fallback_model="",
+        response_memory=True,
+    )
+
+    chat_log2 = ChatLog(hass=hass, conversation_id="conv-mem-dt")
+    chat_log2.async_add_user_content(conversation.UserContent(content="Again"))
+    chat_log2.llm_api = chat_log.llm_api
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log2,
+        model="grok-4.3-latest",
+        options=opts,
+        messages=[
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "First."},
+            {"role": "user", "content": "Again"},
+        ],
+        agent_id=entity.entity_id,
+        service="conversation",
+        fallback_model="",
+        response_memory=True,
+        memory_rendered_user_prompt="You are helpful.",
+    )
+
+    second = mock_openai_client.responses.create.await_args_list[1].kwargs
+    assert second.get("previous_response_id") == "resp_dt1"
+    sys_items = [
+        i for i in second["input"] if isinstance(i, dict) and i.get("role") == "system"
+    ]
+    combined = "\n".join(str(i.get("content") or "") for i in sys_items)
+    assert "Current time is" not in combined
+
+
+async def test_response_memory_exposure_change_resets_and_delivers_api_prompt(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Adding an exposed entity resets the chain; new list reaches the model."""
+    from homeassistant.components.homeassistant.exposed_entities import (
+        async_expose_entity,
+    )
+
+    mock_openai_client.responses.create = AsyncMock(
+        side_effect=[
+            _responses_payload(text="First.", response_id="resp_exp1"),
+            _responses_payload(text="Second.", response_id="resp_exp2"),
+        ]
+    )
+    mock_openai_client.chat.completions.create = AsyncMock(
+        side_effect=AssertionError("Chat Completions must not run with memory on")
+    )
+
+    hass.states.async_set("light.kitchen", "off", {"friendly_name": "Kitchen"})
+    hass.states.async_set("light.hall", "off", {"friendly_name": "Hall"})
+    async_expose_entity(hass, "conversation", "light.kitchen", True)
+    async_expose_entity(hass, "conversation", "light.hall", False)
+
+    entity = _conversation_entity(hass, mock_config_entry)
+    opts = {
+        **entity._llm_options(),  # noqa: SLF001
+        CONF_RESPONSE_MEMORY: True,
+        CONF_HOME_CONTEXT: False,
+        CONF_LIVE_SEARCH: "off",
+        CONF_INTERACTION_MODE: MODE_TOOLS,
+        CONF_LLM_HASS_API: [llm.LLM_API_ASSIST],
+        CONF_PROMPT: "You are helpful.",
+    }
+    conv_id = "conv-mem-exposure"
+
+    chat_log = ChatLog(hass=hass, conversation_id=conv_id)
+    chat_log.async_add_user_content(conversation.UserContent(content="Hello"))
+    user_input = conversation.ConversationInput(
+        text="Hello",
+        context=Context(),
+        conversation_id=conv_id,
+        device_id=None,
+        satellite_id=None,
+        language="en",
+        agent_id=entity.entity_id,
+    )
+    with patch.object(entity, "_llm_options", return_value=opts):
+        await entity._async_handle_message_inner(user_input, chat_log)  # noqa: SLF001
+
+    first = mock_openai_client.responses.create.await_args_list[0].kwargs
+    assert first.get("previous_response_id") is None
+    # HA's api_prompt dumps names/areas (not entity_ids).
+    assert "Kitchen" in (first.get("instructions") or "")
+    assert "Hall" not in (first.get("instructions") or "")
+
+    async_expose_entity(hass, "conversation", "light.hall", True)
+
+    chat_log2 = ChatLog(hass=hass, conversation_id=conv_id)
+    chat_log2.async_add_user_content(conversation.UserContent(content="Again"))
+    user_input2 = conversation.ConversationInput(
+        text="Again",
+        context=Context(),
+        conversation_id=conv_id,
+        device_id=None,
+        satellite_id=None,
+        language="en",
+        agent_id=entity.entity_id,
+    )
+    with patch.object(entity, "_llm_options", return_value=opts):
+        await entity._async_handle_message_inner(  # noqa: SLF001
+            user_input2, chat_log2
+        )
+
+    second = mock_openai_client.responses.create.await_args_list[-1].kwargs
+    assert second.get("previous_response_id") is None
+    instructions = second.get("instructions") or ""
+    assert "Kitchen" in instructions
+    assert "Hall" in instructions
+
+
+async def test_response_memory_state_only_change_keeps_chain(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Entity state changes keep previous_response_id; API prompt still resent."""
+    from homeassistant.components.homeassistant.exposed_entities import (
+        async_expose_entity,
+    )
+
+    mock_openai_client.responses.create = AsyncMock(
+        side_effect=[
+            _responses_payload(text="First.", response_id="resp_state1"),
+            _responses_payload(text="Second.", response_id="resp_state2"),
+        ]
+    )
+    mock_openai_client.chat.completions.create = AsyncMock(
+        side_effect=AssertionError("Chat Completions must not run with memory on")
+    )
+
+    hass.states.async_set(
+        "light.kitchen", "off", {"friendly_name": "Kitchen", "brightness": 0}
+    )
+    async_expose_entity(hass, "conversation", "light.kitchen", True)
+
+    entity = _conversation_entity(hass, mock_config_entry)
+    opts = {
+        **entity._llm_options(),  # noqa: SLF001
+        CONF_RESPONSE_MEMORY: True,
+        CONF_HOME_CONTEXT: False,
+        CONF_LIVE_SEARCH: "off",
+        CONF_INTERACTION_MODE: MODE_TOOLS,
+        CONF_LLM_HASS_API: [llm.LLM_API_ASSIST],
+        CONF_PROMPT: "You are helpful.",
+    }
+    conv_id = "conv-mem-state"
+
+    chat_log = ChatLog(hass=hass, conversation_id=conv_id)
+    chat_log.async_add_user_content(conversation.UserContent(content="Hello"))
+    user_input = conversation.ConversationInput(
+        text="Hello",
+        context=Context(),
+        conversation_id=conv_id,
+        device_id=None,
+        satellite_id=None,
+        language="en",
+        agent_id=entity.entity_id,
+    )
+    with patch.object(entity, "_llm_options", return_value=opts):
+        await entity._async_handle_message_inner(user_input, chat_log)  # noqa: SLF001
+
+    hass.states.async_set(
+        "light.kitchen", "on", {"friendly_name": "Kitchen", "brightness": 200}
+    )
+
+    chat_log2 = ChatLog(hass=hass, conversation_id=conv_id)
+    chat_log2.async_add_user_content(conversation.UserContent(content="Status?"))
+    user_input2 = conversation.ConversationInput(
+        text="Status?",
+        context=Context(),
+        conversation_id=conv_id,
+        device_id=None,
+        satellite_id=None,
+        language="en",
+        agent_id=entity.entity_id,
+    )
+    with patch.object(entity, "_llm_options", return_value=opts):
+        await entity._async_handle_message_inner(  # noqa: SLF001
+            user_input2, chat_log2
+        )
+
+    second = mock_openai_client.responses.create.await_args_list[-1].kwargs
+    assert second.get("previous_response_id") == "resp_state1"
+    assert second.get("instructions") in (None, "")
+    sys_items = [
+        i for i in second["input"] if isinstance(i, dict) and i.get("role") == "system"
+    ]
+    combined = "\n".join(str(i.get("content") or "") for i in sys_items)
+    # HA api_prompt lists names (not entity_ids); states are omitted.
+    assert "Kitchen" in combined
+    assert "Updated Home Assistant API prompt" in combined
+    assert "brightness" not in combined
+    assert "'on'" not in combined and " state: on" not in combined.lower()
+
+
+async def test_response_memory_extra_system_prompt_delivered_and_resets(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Caller extra_system_prompt is delivered; changing it resets the chain."""
+    mock_openai_client.responses.create = AsyncMock(
+        side_effect=[
+            _responses_payload(text="First.", response_id="resp_extra1"),
+            _responses_payload(text="Second.", response_id="resp_extra2"),
+            _responses_payload(text="Third.", response_id="resp_extra3"),
+        ]
+    )
+    mock_openai_client.chat.completions.create = AsyncMock(
+        side_effect=AssertionError("Chat Completions must not run with memory on")
+    )
+
+    entity = _conversation_entity(hass, mock_config_entry)
+    opts = {
+        **entity._llm_options(),  # noqa: SLF001
+        CONF_RESPONSE_MEMORY: True,
+        CONF_HOME_CONTEXT: False,
+        CONF_LIVE_SEARCH: "off",
+        CONF_INTERACTION_MODE: MODE_CHAT_ONLY,
+        CONF_PROMPT: "You are helpful.",
+    }
+    conv_id = "conv-mem-extra"
+
+    async def _turn(text: str, extra: str | None) -> None:
+        chat_log = ChatLog(hass=hass, conversation_id=conv_id)
+        chat_log.async_add_user_content(conversation.UserContent(content=text))
+        user_input = conversation.ConversationInput(
+            text=text,
+            context=Context(),
+            conversation_id=conv_id,
+            device_id=None,
+            satellite_id=None,
+            language="en",
+            agent_id=entity.entity_id,
+            extra_system_prompt=extra,
+        )
+        with patch.object(entity, "_llm_options", return_value=opts):
+            await entity._async_handle_message_inner(  # noqa: SLF001
+                user_input, chat_log
+            )
+
+    await _turn("Hello", "Do not control any device.")
+    await _turn("Follow up", "Do not control any device.")
+    second = mock_openai_client.responses.create.await_args_list[1].kwargs
+    assert second.get("previous_response_id") == "resp_extra1"
+    sys_items = [
+        i for i in second["input"] if isinstance(i, dict) and i.get("role") == "system"
+    ]
+    combined = "\n".join(str(i.get("content") or "") for i in sys_items)
+    assert "Do not control any device." in combined
+    assert "Updated extra system prompt" in combined
+
+    await _turn("New rules", "Only control lights.")
+    third = mock_openai_client.responses.create.await_args_list[2].kwargs
+    assert third.get("previous_response_id") is None
+
+
+async def test_response_memory_rendered_prompt_reaches_chained_turn(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Jinja render changes update chained input without resetting the chain."""
+    mock_openai_client.responses.create = AsyncMock(
+        side_effect=[
+            _responses_payload(text="First.", response_id="resp_jinja1"),
+            _responses_payload(text="Second.", response_id="resp_jinja2"),
+        ]
+    )
+    mock_openai_client.chat.completions.create = AsyncMock(
+        side_effect=AssertionError("Chat Completions must not run with memory on")
+    )
+
+    hass.states.async_set("sensor.mode", "allow", {"friendly_name": "Mode"})
+    entity = _conversation_entity(hass, mock_config_entry)
+    prompt = "Policy: {{ states('sensor.mode') }} door controls."
+    opts = {
+        **entity._llm_options(),  # noqa: SLF001
+        CONF_RESPONSE_MEMORY: True,
+        CONF_HOME_CONTEXT: False,
+        CONF_LIVE_SEARCH: "off",
+        CONF_INTERACTION_MODE: MODE_CHAT_ONLY,
+        CONF_PROMPT: prompt,
+    }
+    conv_id = "conv-mem-jinja"
+
+    chat_log = ChatLog(hass=hass, conversation_id=conv_id)
+    chat_log.async_add_user_content(conversation.UserContent(content="Hello"))
+    user_input = conversation.ConversationInput(
+        text="Hello",
+        context=Context(),
+        conversation_id=conv_id,
+        device_id=None,
+        satellite_id=None,
+        language="en",
+        agent_id=entity.entity_id,
+    )
+    with patch.object(entity, "_llm_options", return_value=opts):
+        await entity._async_handle_message_inner(user_input, chat_log)  # noqa: SLF001
+
+    first = mock_openai_client.responses.create.await_args_list[0].kwargs
+    assert "Policy: allow door controls." in (first.get("instructions") or "")
+
+    hass.states.async_set("sensor.mode", "block", {"friendly_name": "Mode"})
+
+    chat_log2 = ChatLog(hass=hass, conversation_id=conv_id)
+    chat_log2.async_add_user_content(conversation.UserContent(content="Next"))
+    user_input2 = conversation.ConversationInput(
+        text="Next",
+        context=Context(),
+        conversation_id=conv_id,
+        device_id=None,
+        satellite_id=None,
+        language="en",
+        agent_id=entity.entity_id,
+    )
+    with patch.object(entity, "_llm_options", return_value=opts):
+        await entity._async_handle_message_inner(  # noqa: SLF001
+            user_input2, chat_log2
+        )
+
+    second = mock_openai_client.responses.create.await_args_list[-1].kwargs
+    assert second.get("previous_response_id") == "resp_jinja1"
+    sys_items = [
+        i for i in second["input"] if isinstance(i, dict) and i.get("role") == "system"
+    ]
+    combined = "\n".join(str(i.get("content") or "") for i in sys_items)
+    assert "Policy: block door controls." in combined
+    assert "Updated rendered user prompt" in combined
 
 
 async def test_response_memory_default_remains_off() -> None:

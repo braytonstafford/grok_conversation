@@ -102,10 +102,12 @@ from .response_memory import (
     ResponseMemoryStore,
     format_volatile_chain_payload,
     is_previous_response_rejected,
+    labeled_volatile_section,
     latest_user_responses_input,
     normalize_llm_api_ids,
     render_ha_style_date_time_line,
     responses_memory_fingerprint,
+    stable_exposed_entities_signature,
     volatile_context_input_item,
 )
 from .usage import UsageTracker
@@ -146,18 +148,38 @@ def _unwrap_llm_tool(tool: Any) -> Any:
     return current
 
 
-def _chat_log_has_tool_name(chat_log: conversation.ChatLog, name: str) -> bool:
-    """True when ``chat_log.llm_api`` exposes a tool with the given name."""
+def _chat_log_has_datetime_tool(chat_log: conversation.ChatLog) -> bool:
+    """True when Assist exposes GetDateTime (including ``llm__GetDateTime``).
+
+    Matches HA's check: ``tool.name.endswith("GetDateTime")`` on the name
+    visible to HA, and also on the unwrapped tool name.
+    """
     llm_api = getattr(chat_log, "llm_api", None)
     if llm_api is None:
         return False
     for tool in getattr(llm_api, "tools", None) or ():
-        tool_name = getattr(_unwrap_llm_tool(tool), "name", None) or getattr(
-            tool, "name", None
-        )
-        if tool_name == name:
-            return True
+        for candidate in (
+            getattr(tool, "name", None),
+            getattr(_unwrap_llm_tool(tool), "name", None),
+        ):
+            if isinstance(candidate, str) and candidate.endswith("GetDateTime"):
+                return True
     return False
+
+
+def _assist_exposed_entities_signature(hass: Any, assistant: str | None) -> list[dict[str, str]]:
+    """Sorted Assist exposure signature (ids + names, no live states)."""
+    if not assistant:
+        return []
+    get_exposed = getattr(llm, "_get_exposed_entities", None)
+    if get_exposed is None:
+        return []
+    try:
+        exposed = get_exposed(hass, assistant, include_state=False)
+    except Exception:  # noqa: BLE001 — fingerprint must not break the turn
+        LOGGER.debug("Unable to read Assist exposure for memory fingerprint", exc_info=True)
+        return []
+    return stable_exposed_entities_signature(exposed)
 
 
 def _responses_memory_fingerprint_from_options(
@@ -165,13 +187,17 @@ def _responses_memory_fingerprint_from_options(
     model: str | None,
     tools: list[dict[str, Any]] | None,
     options: dict[str, Any],
+    exposed_entities: list[dict[str, str]] | None = None,
+    extra_system_prompt: str | None = None,
 ) -> str:
-    """Fingerprint raw subentry options (never rendered system text)."""
+    """Fingerprint raw subentry options + Assist exposure + caller extras."""
     mode = options.get(CONF_INTERACTION_MODE, RECOMMENDED_INTERACTION_MODE)
     if mode == MODE_CHAT_ONLY:
         api_ids: list[str] = []
+        exposure: list[dict[str, str]] = []
     else:
         api_ids = normalize_llm_api_ids(options.get(CONF_LLM_HASS_API))
+        exposure = list(exposed_entities or [])
     return responses_memory_fingerprint(
         model=model,
         configured_prompt=options.get(CONF_PROMPT),
@@ -190,6 +216,8 @@ def _responses_memory_fingerprint_from_options(
         send_user_name=options.get(
             CONF_SEND_USER_NAME, RECOMMENDED_SEND_USER_NAME
         ),
+        exposed_entities=exposure,
+        extra_system_prompt=extra_system_prompt or "",
     )
 
 
@@ -1419,6 +1447,9 @@ class GrokBaseLLMEntity(Entity):
         response_memory: bool = False,
         memory_volatile_payload: str | None = None,
         memory_presearch_brief: str | None = None,
+        memory_api_prompt: str | None = None,
+        memory_extra_system_prompt: str | None = None,
+        memory_rendered_user_prompt: str | None = None,
     ) -> None:
         """Run chat completions + tool loop. Does not depend on ConversationInput.
 
@@ -1428,9 +1459,9 @@ class GrokBaseLLMEntity(Entity):
         ``code_interpreter``) alongside HA function tools. Otherwise uses Chat
         Completions.
 
-        ``memory_volatile_payload`` / ``memory_presearch_brief`` are built by
-        the conversation entity from live state (never from rendered system
-        text) and delivered as a system input item on chained memory turns.
+        Memory kwargs (``memory_*``) are first-class values from the
+        conversation entity — never inferred by stripping rendered system
+        text — and are delivered as a system input item on chained turns.
         """
         opts = options if options is not None else self._llm_options()
         active_model = remap_retired_chat_model(
@@ -1555,6 +1586,9 @@ class GrokBaseLLMEntity(Entity):
                             response_memory=use_response_memory,
                             memory_volatile_payload=memory_volatile_payload,
                             memory_presearch_brief=memory_presearch_brief,
+                            memory_api_prompt=memory_api_prompt,
+                            memory_extra_system_prompt=memory_extra_system_prompt,
+                            memory_rendered_user_prompt=memory_rendered_user_prompt,
                         )
                     else:
                         await self._async_tool_loop(
@@ -1692,6 +1726,9 @@ class GrokBaseLLMEntity(Entity):
         response_memory: bool = False,
         memory_volatile_payload: str | None = None,
         memory_presearch_brief: str | None = None,
+        memory_api_prompt: str | None = None,
+        memory_extra_system_prompt: str | None = None,
+        memory_rendered_user_prompt: str | None = None,
     ) -> None:
         """Responses loop with server tools + HA function tools.
 
@@ -1706,11 +1743,11 @@ class GrokBaseLLMEntity(Entity):
         When ``response_memory`` is on, successful responses are stored with
         ``store=true`` and the id is remembered per HA ``conversation_id`` so
         follow-up turns send ``previous_response_id`` plus only the new input.
-        Volatile home/time/date and pre-search briefs are passed separately
-        (``memory_volatile_payload`` / ``memory_presearch_brief``) and never
-        participate in the configuration fingerprint. On chained turns they
-        are delivered as a system input item; xAI retains those inputs in the
-        server-side conversation history (they accumulate — prefer the latest).
+        Chained turns deliver fresh rendered prompt / HA API prompt / caller
+        extra / home context / pre-search brief as a system input item; xAI
+        retains those inputs server-side (they accumulate — prefer the latest).
+        The fingerprint uses raw config + Assist exposure ids/names (not
+        states) + the caller extra prompt — never live rendered instructions.
 
         Final assistant text is delivered via the Assist delta stream so the
         UI is not blank while waiting for a bulk content write. If the
@@ -1788,14 +1825,23 @@ class GrokBaseLLMEntity(Entity):
         use_memory = bool(response_memory)
         memory_store = self._response_memory_store() if use_memory else None
         memory_subentry = self._response_memory_subentry_id()
-        # Fingerprint raw configuration inputs only — never rendered
-        # instructions — so volatile time/home/search context cannot reset
-        # the chain (#85). Model / prompt / tools / Assist mode / flags do.
+        # Fingerprint raw config + Assist exposure ids/names (not states) +
+        # caller extra_system_prompt. Never hash rendered instructions or
+        # live entity state (#85).
+        llm_context = getattr(getattr(chat_log, "llm_api", None), "llm_context", None)
+        assistant = getattr(llm_context, "assistant", None)
+        exposed_sig = (
+            _assist_exposed_entities_signature(self.hass, assistant)
+            if use_memory
+            else []
+        )
         memory_fp = (
             _responses_memory_fingerprint_from_options(
                 model=model,
                 tools=tools,
                 options=options,
+                exposed_entities=exposed_sig,
+                extra_system_prompt=memory_extra_system_prompt,
             )
             if use_memory
             else ""
@@ -1825,17 +1871,36 @@ class GrokBaseLLMEntity(Entity):
                 if stored_id:
                     previous_response_id = stored_id
                     # xAI rejects instructions together with previous_response_id
-                    # (docs.grok.com / Responses). Deliver fresh volatile
-                    # home/time/date and pre-search brief as a system input
-                    # item. These updates accumulate in xAI's server-side
+                    # (docs.grok.com / Responses). Deliver fresh rendered prompt,
+                    # HA API prompt, caller extras, and volatile home/time as a
+                    # system input item. These accumulate in xAI's server-side
                     # history — the model should prefer the latest values (#85).
+                    api_prompt = memory_api_prompt
+                    if api_prompt is None and getattr(chat_log, "llm_api", None):
+                        api_prompt = getattr(chat_log.llm_api, "api_prompt", None)
                     volatile_parts: list[str | None] = [
+                        labeled_volatile_section(
+                            "Updated rendered user prompt "
+                            "(supersedes any earlier rendered prompt):",
+                            memory_rendered_user_prompt,
+                        ),
+                        labeled_volatile_section(
+                            "Updated Home Assistant API prompt "
+                            "(exposed devices/areas; supersedes any earlier "
+                            "API prompt):",
+                            api_prompt,
+                        ),
+                        labeled_volatile_section(
+                            "Updated extra system prompt "
+                            "(supersedes any earlier extra system prompt):",
+                            memory_extra_system_prompt,
+                        ),
                         memory_volatile_payload,
                         memory_presearch_brief,
                     ]
-                    # HA injects DATE_TIME_PROMPT when GetDateTime is absent;
-                    # mirror that on chained turns without parsing rendered text.
-                    if not _chat_log_has_tool_name(chat_log, "GetDateTime"):
+                    # HA injects DATE_TIME_PROMPT when GetDateTime is absent
+                    # (including namespaced llm__GetDateTime).
+                    if not _chat_log_has_datetime_tool(chat_log):
                         volatile_parts.append(
                             render_ha_style_date_time_line(dt_util.now())
                         )
