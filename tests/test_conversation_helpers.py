@@ -14,6 +14,12 @@ from custom_components.grok_conversation.const import (
     remap_retired_chat_model,
 )
 from custom_components.grok_conversation.entity import (
+    _READ_ONLY_TOOL_NAMES,
+    _httpx_error_kind,
+    _map_stream_transport_error,
+    _tool_is_read_only,
+    _tool_name_is_state_changing,
+    _unwrap_llm_tool,
     model_supports_vision,
     resolve_vision_model,
 )
@@ -145,3 +151,120 @@ def test_remap_retired_fast_and_fallback_models(
     assert "grok-3-mini-fast" in caplog.text
     # Current models pass through
     assert remap_retired_chat_model("grok-4.6", RECOMMENDED_FAST_MODEL) == "grok-4.6"
+
+
+def test_tool_is_read_only_detects_assist_and_template_tools() -> None:
+    """Known Assist names and template custom tools are read-only (#82)."""
+    from types import SimpleNamespace
+
+    assert "GetLiveContext" in _READ_ONLY_TOOL_NAMES
+    assert "GetDateTime" in _READ_ONLY_TOOL_NAMES
+    assert "HassGetState" in _READ_ONLY_TOOL_NAMES
+    assert _tool_is_read_only(SimpleNamespace(name="GetLiveContext"))
+    assert _tool_is_read_only(SimpleNamespace(name="GetDateTime"))
+    assert not _tool_is_read_only(SimpleNamespace(name="test_light"))
+    assert _tool_is_read_only(
+        SimpleNamespace(name="format_greeting", is_template_action=True)
+    )
+    assert not _tool_is_read_only(
+        SimpleNamespace(name="porch_on", is_template_action=False)
+    )
+
+
+def test_tool_is_read_only_explicit_annotation_wins_over_name() -> None:
+    """Explicit read_only=False overrides a known read-only name (SF3)."""
+    from types import SimpleNamespace
+
+    annotations = SimpleNamespace(read_only=False)
+    assert not _tool_is_read_only(
+        SimpleNamespace(name="GetLiveContext", annotations=annotations)
+    )
+    annotations_ro = SimpleNamespace(read_only=True)
+    assert _tool_is_read_only(
+        SimpleNamespace(name="custom_write_looking", annotations=annotations_ro)
+    )
+
+
+def test_tool_is_read_only_unwraps_namespaced_template_tool() -> None:
+    """HA 2026.7 NamespacedTool wrappers still expose template read-only (SF3)."""
+    from types import SimpleNamespace
+
+    class NamespacedTool:  # noqa: N801 - mirror HA class name for unwrap
+        def __init__(self, namespace: str, tool: object) -> None:
+            self.namespace = namespace
+            self.name = f"{namespace}__{getattr(tool, 'name', 'tool')}"
+            self.tool = tool
+
+    inner = SimpleNamespace(name="format_greeting", is_template_action=True)
+    wrapped = NamespacedTool("assist", inner)
+    assert _unwrap_llm_tool(wrapped) is inner
+    assert _tool_is_read_only(wrapped)
+
+
+def test_httpx_error_kind_classifies_timeout_and_transport() -> None:
+    """Raw httpx / httpx2 stream errors are classified for remapping (MF1)."""
+    import importlib
+
+    mod = None
+    for name in ("httpx", "httpx2"):
+        try:
+            mod = importlib.import_module(name)
+            break
+        except ImportError:
+            continue
+    if mod is None:
+        pytest.skip("httpx not installed")
+
+    req = mod.Request("POST", "https://api.x.ai/v1/chat/completions")
+    timeout = mod.ReadTimeout("read timed out", request=req)
+    disconnect = mod.RemoteProtocolError("server disconnected", request=req)
+    assert _httpx_error_kind(timeout) == "timeout"
+    assert _httpx_error_kind(disconnect) == "connection"
+    assert _httpx_error_kind(RuntimeError("nope")) is None
+
+
+def test_mcp_prefixed_names_are_state_changing_without_annotation() -> None:
+    """Unannotated mcp__/script__ names must not inherit Assist read-only."""
+    from types import SimpleNamespace
+
+    assert not _tool_is_read_only(SimpleNamespace(name="mcp__GetLiveContext"))
+    assert not _tool_is_read_only(SimpleNamespace(name="script__GetState"))
+    assert _tool_name_is_state_changing("mcp__GetLiveContext", {})
+    assert _tool_name_is_state_changing("script__GetState", {})
+    assert not _tool_name_is_state_changing("GetLiveContext", {})
+    # Registered unannotated mcp tool is still a write.
+    mcp_tool = SimpleNamespace(name="mcp__GetLiveContext")
+    assert _tool_name_is_state_changing(
+        "mcp__GetLiveContext", {"mcp__GetLiveContext": mcp_tool}
+    )
+
+
+def test_map_stream_transport_error_without_request_uses_placeholder() -> None:
+    """httpx errors with no attached request must not raise RuntimeError."""
+    import importlib
+
+    import openai
+
+    mod = None
+    for name in ("httpx", "httpx2"):
+        try:
+            mod = importlib.import_module(name)
+            break
+        except ImportError:
+            continue
+    if mod is None:
+        pytest.skip("httpx not installed")
+
+    # Construct without a request — accessing .request raises RuntimeError.
+    err = mod.ReadTimeout("read timed out", request=None)
+    with pytest.raises(RuntimeError):
+        _ = err.request
+
+    mapped = _map_stream_transport_error(err)
+    assert isinstance(mapped, openai.APITimeoutError)
+    assert mapped.request is not None
+
+    disconnect = mod.RemoteProtocolError("server disconnected", request=None)
+    mapped_conn = _map_stream_transport_error(disconnect)
+    assert isinstance(mapped_conn, openai.APIConnectionError)
+    assert mapped_conn.request is not None

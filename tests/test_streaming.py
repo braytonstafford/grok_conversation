@@ -32,6 +32,7 @@ from custom_components.grok_conversation.exceptions import TokenLengthExceededEr
 
 from test_conversation import (
     ClosableStream,
+    _ReadOnlyRecordingTool,
     _RecordingTool,
     _chunk,
     _completion_response,
@@ -43,6 +44,34 @@ from test_conversation import (
 )
 
 ToolResult = getattr(llm, "ToolResult", None)
+
+
+def _httpx_mod():
+    """Return httpx or httpx2 (openai 2.x vs 3.x), or None."""
+    import importlib
+
+    for name in ("httpx", "httpx2"):
+        try:
+            return importlib.import_module(name)
+        except ImportError:
+            continue
+    return None
+
+
+def _httpx_read_timeout():
+    mod = _httpx_mod()
+    if mod is None:
+        pytest.skip("httpx not installed")
+    req = mod.Request("POST", "https://api.x.ai/v1/chat/completions")
+    return mod.ReadTimeout("read timed out", request=req)
+
+
+def _httpx_remote_disconnect():
+    mod = _httpx_mod()
+    if mod is None:
+        pytest.skip("httpx not installed")
+    req = mod.Request("POST", "https://api.x.ai/v1/chat/completions")
+    return mod.RemoteProtocolError("server disconnected", request=req)
 
 
 @pytest.mark.asyncio
@@ -553,6 +582,169 @@ async def test_mid_stream_error_falls_back_and_closes(
         for c in mock_openai_client.chat.completions.create.await_args_list
     ]
     assert models == ["grok-4.3-latest", "grok-4.6"]
+
+
+async def test_mid_stream_httpx_timeout_falls_back_before_tools(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Raw mid-stream httpx ReadTimeout remaps and falls back (MF1 / AC-1)."""
+    entity = _conversation_entity(hass, mock_config_entry)
+
+    async def _timeout_agen():
+        yield _chunk(content="Partial ")
+        raise _httpx_read_timeout()
+
+    failing = ClosableStream(_timeout_agen())
+    mock_openai_client.chat.completions.create = _streaming_create_mock(
+        [failing, _completion_response("Fallback after httpx timeout.")]
+    )
+
+    chat_log = ChatLog(hass=hass, conversation_id="conv-httpx-timeout-fb")
+    chat_log.async_add_user_content(conversation.UserContent(content="Hi"))
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log,
+        model="grok-4.3-latest",
+        options={
+            CONF_CHAT_MODEL: "grok-4.3-latest",
+            CONF_FALLBACK_MODEL: "grok-4.6",
+        },
+        messages=[
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Hi"},
+        ],
+        agent_id=entity.entity_id,
+        service="conversation",
+        fallback_model="grok-4.6",
+    )
+
+    assert failing.closed
+    models = [
+        c.kwargs["model"]
+        for c in mock_openai_client.chat.completions.create.await_args_list
+    ]
+    assert models == ["grok-4.3-latest", "grok-4.6"]
+    assert any(
+        isinstance(c, conversation.AssistantContent)
+        and c.content == "Fallback after httpx timeout."
+        for c in chat_log.content
+    )
+
+
+async def test_mid_stream_httpx_disconnect_falls_back_after_readonly(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Mid-stream disconnect after a read-only tool still falls back (MF1)."""
+    tool = _ReadOnlyRecordingTool()
+    entity = _conversation_entity(hass, mock_config_entry)
+
+    async def _disconnect_agen():
+        yield _chunk(content="More ")
+        raise _httpx_remote_disconnect()
+
+    failing = ClosableStream(_disconnect_agen())
+    mock_openai_client.chat.completions.create = _streaming_create_mock(
+        [
+            _completion_response(
+                tool_calls=[_tool_call("GetLiveContext", "{}")]
+            ),
+            failing,
+            _completion_response("Fallback after disconnect."),
+        ]
+    )
+
+    chat_log = ChatLog(hass=hass, conversation_id="conv-httpx-disconnect-ro")
+    chat_log.llm_api = _mock_llm_api(hass, tool)
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="What is on?")
+    )
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log,
+        model="grok-4.3-latest",
+        options={
+            CONF_CHAT_MODEL: "grok-4.3-latest",
+            CONF_FALLBACK_MODEL: "grok-4.6",
+        },
+        messages=[
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "What is on?"},
+        ],
+        agent_id=entity.entity_id,
+        service="conversation",
+        fallback_model="grok-4.6",
+    )
+
+    assert tool.calls == [{}]
+    assert failing.closed
+    models = [
+        c.kwargs["model"]
+        for c in mock_openai_client.chat.completions.create.await_args_list
+    ]
+    assert models == ["grok-4.3-latest", "grok-4.3-latest", "grok-4.6"]
+    fallback_kwargs = mock_openai_client.chat.completions.create.await_args_list[2].kwargs
+    assert [m.get("role") for m in fallback_kwargs["messages"]] == ["system", "user"]
+
+
+async def test_mid_stream_httpx_timeout_blocked_after_write(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Mid-stream httpx timeout after a write does not fall back (MF1 + #82)."""
+    tool = _RecordingTool()
+    entity = _conversation_entity(hass, mock_config_entry)
+
+    async def _timeout_agen():
+        yield _chunk(content="Partial ")
+        raise _httpx_read_timeout()
+
+    failing = ClosableStream(_timeout_agen())
+    mock_openai_client.chat.completions.create = _streaming_create_mock(
+        [
+            _completion_response(
+                tool_calls=[_tool_call("test_light", '{"action":"turn_on"}')]
+            ),
+            failing,
+            _completion_response("Should not reach fallback."),
+        ]
+    )
+
+    chat_log = ChatLog(hass=hass, conversation_id="conv-httpx-timeout-write")
+    chat_log.llm_api = _mock_llm_api(hass, tool)
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="Turn on the light")
+    )
+
+    with pytest.raises(
+        HomeAssistantError, match="device actions may already have run"
+    ):
+        await entity._async_handle_chat_log(  # noqa: SLF001
+            chat_log,
+            model="grok-4.3-latest",
+            options={
+                CONF_CHAT_MODEL: "grok-4.3-latest",
+                CONF_FALLBACK_MODEL: "grok-4.6",
+            },
+            messages=[
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": "Turn on the light"},
+            ],
+            agent_id=entity.entity_id,
+            service="conversation",
+            fallback_model="grok-4.6",
+        )
+
+    assert tool.calls == [{"action": "turn_on"}]
+    assert failing.closed
+    assert mock_openai_client.chat.completions.create.await_count == 2
+    assert any(
+        isinstance(c, conversation.ToolResultContent)
+        and getattr(c, "tool_name", None) == "test_light"
+        for c in chat_log.content
+    )
 
 
 async def test_streaming_interleaved_parallel_tool_calls_execute(
