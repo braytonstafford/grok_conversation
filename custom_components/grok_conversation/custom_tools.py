@@ -514,6 +514,17 @@ def _validate_action(
             "on the custom-tools allowlist.",
             error_key="custom_tools_blocked_service",
         )
+    # ``data.exclude`` is only a passthrough for named scripts; elsewhere users
+    # must use ``target.exclude``.
+    if (
+        domain != "script"
+        and isinstance(action.get("data"), dict)
+        and CONF_EXCLUDE in action["data"]
+    ):
+        raise CustomToolsValidationError(
+            f"{prefix} ('{name}'): data.exclude is only allowed for script "
+            "actions; put exclusions under target.exclude.",
+        )
     for key in ("data", "target"):
         if key in action and action[key] is not None and not isinstance(
             action[key], (dict, list, str)
@@ -567,8 +578,35 @@ def _validate_exclude_mapping(
     for key in _TARGET_KEYS:
         if key not in exclude:
             continue
+        value = exclude[key]
+        if value is None or value == "" or value == []:
+            _raise(
+                f"exclude.{key} must be a non-empty selector "
+                "(null, empty string, and [] are not allowed)."
+            )
+        if isinstance(value, list) and not value:
+            _raise(f"exclude.{key} must be a non-empty selector.")
+        if isinstance(value, list):
+            for item in value:
+                if not isinstance(item, str) or not item.strip():
+                    _raise(
+                        f"exclude.{key} entries must be non-empty strings."
+                    )
+                if "," in item:
+                    _raise(
+                        f"exclude.{key} entries must be single ids "
+                        "(comma-separated values are not allowed)."
+                    )
+        elif isinstance(value, str):
+            if "," in value:
+                _raise(
+                    f"exclude.{key} must be a single id "
+                    "(comma-separated values are not allowed)."
+                )
+        else:
+            _raise(f"exclude.{key} must be a string or list of strings.")
         try:
-            _reject_match_all(exclude[key])
+            _reject_match_all(value)
         except HomeAssistantError as err:
             _raise(str(err), err)
     return exclude
@@ -757,6 +795,114 @@ def _merge_target_selectors(
     return combined
 
 
+def _direct_entity_id_members(
+    hass: HomeAssistant, entity_id: str
+) -> list[str] | None:
+    """Return ``entity_id`` attribute members when present as str/list of ids.
+
+    Used for helper groups (light/switch/cover/…), old-style ``group.*``, and
+    scene membership. Returns ``None`` when the attribute is absent.
+    """
+    state = hass.states.get(entity_id)
+    if state is None:
+        return None
+    raw = state.attributes.get(ATTR_ENTITY_ID)
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        items = [raw]
+    elif isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    else:
+        return None
+    members: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        normalized = _normalize_entity_id(item)
+        if normalized:
+            members.append(normalized)
+    return members
+
+
+def _expand_entity_id_attributes(
+    hass: HomeAssistant,
+    entity_ids: set[str],
+    *,
+    leave_domains: frozenset[str] = frozenset(),
+) -> set[str]:
+    """Recursively expand entities that expose an ``entity_id`` list attribute.
+
+    Entities whose domain is in ``leave_domains`` (typically ``scene``) stay as
+    leaf targets for the service call; callers that need their members should
+    expand those separately. Cycles fail closed.
+    """
+    result: set[str] = set()
+    visiting: set[str] = set()
+    done: set[str] = set()
+
+    def _walk(entity_id: str) -> None:
+        entity_id = _normalize_entity_id(entity_id)
+        if not entity_id:
+            return
+        if entity_id in visiting:
+            raise HomeAssistantError(
+                f"Cycle detected while expanding group/scene members at "
+                f"'{entity_id}'."
+            )
+        if entity_id in done:
+            return
+        visiting.add(entity_id)
+        domain = entity_id.split(".", 1)[0]
+        members = _direct_entity_id_members(hass, entity_id)
+        if members is not None and domain not in leave_domains:
+            for member in members:
+                _walk(member)
+        else:
+            result.add(entity_id)
+        visiting.remove(entity_id)
+        done.add(entity_id)
+
+    # First pass: GenericGroup / legacy group.* expansion from HA helpers.
+    prelim = _normalize_entity_id_set(
+        group_helper.expand_entity_ids(hass, list(entity_ids))
+    )
+    for entity_id in prelim | _normalize_entity_id_set(entity_ids):
+        _walk(entity_id)
+    return result
+
+
+def _controlled_members_including_groups(
+    hass: HomeAssistant, entity_ids: set[str] | list[str]
+) -> set[str]:
+    """Expand scene/group ``entity_id`` members recursively (for exclude checks)."""
+    members: set[str] = set()
+    visiting: set[str] = set()
+
+    def _walk(entity_id: str) -> None:
+        entity_id = _normalize_entity_id(entity_id)
+        if not entity_id:
+            return
+        if entity_id in visiting:
+            raise HomeAssistantError(
+                f"Cycle detected while expanding members at '{entity_id}'."
+            )
+        if entity_id in members:
+            return
+        visiting.add(entity_id)
+        nested = _direct_entity_id_members(hass, entity_id)
+        if nested is None:
+            members.add(entity_id)
+        else:
+            for child in nested:
+                _walk(child)
+        visiting.remove(entity_id)
+
+    for entity_id in entity_ids:
+        _walk(entity_id)
+    return members
+
+
 def _extract_selector_entity_ids(
     hass: HomeAssistant, mapping: dict[str, Any], *, expand_group: bool
 ) -> set[str]:
@@ -779,9 +925,7 @@ def _deny_scenes_controlling_excluded(
     for entity_id in sorted(entity_ids):
         if not entity_id.startswith("scene."):
             continue
-        members = _normalize_entity_id_set(
-            _scene_controlled_entity_ids(hass, [entity_id])
-        )
+        members = _controlled_members_including_groups(hass, [entity_id])
         overlap = members & excluded
         if overlap:
             raise HomeAssistantError(
@@ -800,16 +944,22 @@ def _resolve_target_entity_ids(
 
     Returns ``(included_entity_ids, excluded_entity_ids)`` (both normalized).
 
-    When exclusions are present, remaining group entities are expanded into
-    members so excluded lights cannot be reached via a light group, and scenes
-    that still control an excluded member are denied.
+    When exclusions are present, helper groups (light/switch/cover/…) and
+    old-style groups are expanded via their ``entity_id`` attribute so excluded
+    members cannot be reached indirectly; scenes that still control an excluded
+    member (including via nested groups) are denied.
     """
     combined = _merge_target_selectors(target, data)
     exclude_cfg = combined.pop(CONF_EXCLUDE, None)
     include_keys = {key: combined[key] for key in _TARGET_KEYS if key in combined}
     if not include_keys:
         excluded_only = (
-            _extract_selector_entity_ids(hass, exclude_cfg, expand_group=True)
+            _expand_entity_id_attributes(
+                hass,
+                _extract_selector_entity_ids(
+                    hass, exclude_cfg, expand_group=True
+                ),
+            )
             if exclude_cfg
             else set()
         )
@@ -820,16 +970,18 @@ def _resolve_target_entity_ids(
     )
     excluded: set[str] = set()
     if exclude_cfg:
-        # Expand groups in exclude so excluding a group removes its members
-        # (safe option; documented in README).
-        excluded = _extract_selector_entity_ids(
-            hass, exclude_cfg, expand_group=True
+        # Resolve exclude selectors (area/device/label/floor/entity), then
+        # recursively expand helper/old-style groups so excluding a group or a
+        # label that matches a group removes its members.
+        excluded = _expand_entity_id_attributes(
+            hass,
+            _extract_selector_entity_ids(hass, exclude_cfg, expand_group=True),
         )
         entity_ids -= excluded
-        # Expand any remaining group entities so excluded members cannot be
-        # reached indirectly through a light/switch group target.
-        entity_ids = _normalize_entity_id_set(
-            group_helper.expand_entity_ids(hass, list(entity_ids))
+        # Expand remaining helper groups into members; keep scenes as leaves
+        # for the service call (denied separately if they reach excluded).
+        entity_ids = _expand_entity_id_attributes(
+            hass, entity_ids, leave_domains=frozenset({"scene"})
         )
         entity_ids -= excluded
         _deny_scenes_controlling_excluded(hass, entity_ids, excluded)
@@ -1227,12 +1379,10 @@ class CustomYamlTool(llm.Tool):
             exposed = []
 
         # scene.turn_on applies member states; require every controlled entity
-        # (from the scene's entity_id attribute) to be Assist-exposed too, and
+        # (recursively expanding nested groups) to be Assist-exposed too, and
         # deny when any member is excluded.
         if domain == "scene" and exposed:
-            members = _normalize_entity_id_set(
-                _scene_controlled_entity_ids(hass, exposed)
-            )
+            members = _controlled_members_including_groups(hass, exposed)
             if members & excluded_ids:
                 raise HomeAssistantError(
                     "Scene controls excluded entit(ies): "
@@ -1243,12 +1393,14 @@ class CustomYamlTool(llm.Tool):
 
         service_data = _strip_target_keys(dict(data))
 
-        # scene.apply takes arbitrary entities in data.entities — require
-        # Assist exposure (and respect exclusions) for each.
+        # scene.apply takes arbitrary entities in data.entities — expand nested
+        # groups, require Assist exposure, and respect exclusions.
         if domain == "scene" and service == "apply":
             raw_entities = service_data.get("entities")
             if isinstance(raw_entities, dict) and raw_entities:
-                apply_ids = _normalize_entity_id_set(list(raw_entities.keys()))
+                apply_ids = _controlled_members_including_groups(
+                    hass, list(raw_entities.keys())
+                )
                 if apply_ids & excluded_ids:
                     raise HomeAssistantError(
                         "scene.apply entities include excluded entit(ies): "

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from homeassistant.components import conversation
 from homeassistant.components.conversation.chat_log import ChatLog
 from homeassistant.components.homeassistant.exposed_entities import async_expose_entity
@@ -1388,6 +1389,50 @@ def test_data_exclude_preserved_for_scripts() -> None:
     assert tool._action["data"]["exclude"] == "kids_room"  # noqa: SLF001
 
 
+def test_data_exclude_rejected_for_non_script_domains() -> None:
+    """Non-script domains must use target.exclude, not data.exclude."""
+    assert (
+        validate_custom_tools_option(
+            """
+- name: bad_data_exclude
+  description: light with data.exclude
+  parameters: {type: object, properties: {}}
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      entity_id: light.a
+    data:
+      exclude:
+        entity_id: light.b
+"""
+        )
+        == "custom_tools_invalid"
+    )
+
+
+def test_exclude_empty_selector_values_rejected() -> None:
+    """exclude.entity_id null / [] / '' are rejected at config time."""
+    for bad in ("null", "[]", '""'):
+        assert (
+            validate_custom_tools_option(
+                f"""
+- name: bad_empty_exclude
+  description: empty exclude value
+  parameters: {{type: object, properties: {{}}}}
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      entity_id: light.a
+      exclude:
+        entity_id: {bad}
+"""
+            )
+            == "custom_tools_invalid"
+        ), bad
+
+
 async def test_chat_only_dropped_tool_call_by_name_errors(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
@@ -1439,3 +1484,235 @@ async def test_chat_only_dropped_tool_call_by_name_errors(
     assert tool_msgs
     assert "not found" in tool_msgs[0]["content"].lower()
     assert "set_porch_brightness" in tool_msgs[0]["content"]
+
+
+def _helper_group_state(
+    hass: HomeAssistant, group_id: str, members: list[str]
+) -> None:
+    """Simulate an HA helper group (light/switch/cover) via entity_id attr."""
+    hass.states.async_set(group_id, "on", {"entity_id": members})
+    async_expose_entity(hass, "conversation", group_id, True)
+
+
+async def test_mf5_helper_light_group_direct_and_excluded(
+    hass: HomeAssistant,
+) -> None:
+    """Helper light groups expand for include and exclude (not just group.*)."""
+    for eid in ("light.a", "light.b", "light.c"):
+        hass.states.async_set(eid, "off")
+        async_expose_entity(hass, "conversation", eid, True)
+    _helper_group_state(hass, "light.kitchen_all", ["light.a", "light.b"])
+
+    calls: list[Any] = []
+
+    async def _capture(call):
+        calls.append(call)
+
+    hass.services.async_register("light", "turn_on", _capture)
+
+    # Direct target of helper group with exclude member.
+    yaml_direct = """
+- name: kitchen_except_b
+  description: helper light group
+  parameters:
+    type: object
+    properties: {}
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      entity_id: light.kitchen_all
+      exclude:
+        entity_id: light.b
+"""
+    tool = build_custom_tools(yaml_direct)[0]
+    api = _mock_llm_api(hass, tool)
+    await tool.async_call(
+        hass,
+        llm.ToolInput(tool_name="kitchen_except_b", tool_args={}),
+        api.llm_context,
+    )
+    assert len(calls) == 1
+    assert _entity_ids_from_call(calls[0]) == {"light.a"}
+
+    # Excluding the helper group removes its members from a broader include.
+    calls.clear()
+    yaml_exclude_group = """
+- name: all_but_helper
+  description: exclude helper group
+  parameters:
+    type: object
+    properties: {}
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      entity_id:
+        - light.a
+        - light.b
+        - light.c
+      exclude:
+        entity_id: light.kitchen_all
+"""
+    tool = build_custom_tools(yaml_exclude_group)[0]
+    api = _mock_llm_api(hass, tool)
+    await tool.async_call(
+        hass,
+        llm.ToolInput(tool_name="all_but_helper", tool_args={}),
+        api.llm_context,
+    )
+    assert len(calls) == 1
+    assert _entity_ids_from_call(calls[0]) == {"light.c"}
+
+
+async def test_mf5_helper_group_via_area_and_inside_scene(
+    hass: HomeAssistant,
+) -> None:
+    """Helper groups via area expand; scenes nesting groups honor exclude."""
+    from homeassistant.helpers import entity_registry as er
+
+    area = ar.async_get(hass).async_create("Kitchen")
+    registry = er.async_get(hass)
+    for suffix in ("a", "b"):
+        entry = registry.async_get_or_create(
+            "light", "test", f"hl_{suffix}", suggested_object_id=f"hl_{suffix}"
+        )
+        registry.async_update_entity(entry.entity_id, area_id=area.id)
+        hass.states.async_set(entry.entity_id, "off")
+        async_expose_entity(hass, "conversation", entry.entity_id, True)
+
+    light_a = registry.async_get_entity_id("light", "test", "hl_a")
+    light_b = registry.async_get_entity_id("light", "test", "hl_b")
+    assert light_a and light_b
+
+    # Helper group in the same area (platform-style entity_id attr).
+    group_entry = registry.async_get_or_create(
+        "light", "group", "kitchen_all", suggested_object_id="kitchen_all_area"
+    )
+    registry.async_update_entity(group_entry.entity_id, area_id=area.id)
+    _helper_group_state(hass, group_entry.entity_id, [light_a, light_b])
+
+    calls: list[Any] = []
+
+    async def _capture(call):
+        calls.append(call)
+
+    hass.services.async_register("light", "turn_on", _capture)
+    yaml_area = f"""
+- name: area_except_b
+  description: area with helper group
+  parameters:
+    type: object
+    properties: {{}}
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      area_id: {area.id}
+      exclude:
+        entity_id: {light_b}
+"""
+    tool = build_custom_tools(yaml_area)[0]
+    api = _mock_llm_api(hass, tool)
+    await tool.async_call(
+        hass,
+        llm.ToolInput(tool_name="area_except_b", tool_args={}),
+        api.llm_context,
+    )
+    assert len(calls) == 1
+    targeted = _entity_ids_from_call(calls[0])
+    assert light_b not in targeted
+    assert light_a in targeted
+    assert group_entry.entity_id not in targeted
+
+    # Scene whose entity_id lists a helper group still reaches excluded members.
+    hass.states.async_set(
+        "scene.nested",
+        "scening",
+        {"entity_id": [group_entry.entity_id]},
+    )
+    async_expose_entity(hass, "conversation", "scene.nested", True)
+    yaml_scene = f"""
+- name: scene_nested_group
+  description: scene contains helper group
+  parameters:
+    type: object
+    properties: {{}}
+  action:
+    type: service
+    service: scene.turn_on
+    target:
+      entity_id: scene.nested
+      exclude:
+        entity_id: {light_b}
+"""
+    tool = build_custom_tools(yaml_scene)[0]
+    api = _mock_llm_api(hass, tool)
+    scene_called = False
+
+    async def _scene_capture(_call):
+        nonlocal scene_called
+        scene_called = True
+
+    hass.services.async_register("scene", "turn_on", _scene_capture)
+    try:
+        await tool.async_call(
+            hass,
+            llm.ToolInput(tool_name="scene_nested_group", tool_args={}),
+            api.llm_context,
+        )
+        raise AssertionError("expected nested helper-group scene denial")
+    except HomeAssistantError as err:
+        assert "excluded" in str(err).lower()
+    assert scene_called is False
+
+
+@pytest.mark.parametrize(
+    ("domain", "group_id", "members"),
+    [
+        ("switch", "switch.kitchen_all", ["switch.a", "switch.b"]),
+        ("cover", "cover.kitchen_all", ["cover.a", "cover.b"]),
+    ],
+)
+async def test_mf5_helper_switch_and_cover_groups(
+    hass: HomeAssistant,
+    domain: str,
+    group_id: str,
+    members: list[str],
+) -> None:
+    """Switch and cover helper groups expand the same way as light groups."""
+    for eid in members:
+        hass.states.async_set(eid, "off")
+        async_expose_entity(hass, "conversation", eid, True)
+    _helper_group_state(hass, group_id, members)
+
+    calls: list[Any] = []
+
+    async def _capture(call):
+        calls.append(call)
+
+    service = "turn_on" if domain == "switch" else "open_cover"
+    hass.services.async_register(domain, service, _capture)
+    yaml_text = f"""
+- name: helper_except_b
+  description: {domain} helper group
+  parameters:
+    type: object
+    properties: {{}}
+  action:
+    type: service
+    service: {domain}.{service}
+    target:
+      entity_id: {group_id}
+      exclude:
+        entity_id: {members[1]}
+"""
+    tool = build_custom_tools(yaml_text)[0]
+    api = _mock_llm_api(hass, tool)
+    await tool.async_call(
+        hass,
+        llm.ToolInput(tool_name="helper_except_b", tool_args={}),
+        api.llm_context,
+    )
+    assert len(calls) == 1
+    assert _entity_ids_from_call(calls[0]) == {members[0]}
