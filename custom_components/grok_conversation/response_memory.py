@@ -236,9 +236,19 @@ def stable_exposed_entities_signature(
     if any(key in exposed_entities for key in ("entities", "script", "calendar")):
         items: list[tuple[Any, Any]] = []
         for bucket in ("entities", "script", "calendar"):
-            items.extend((exposed_entities.get(bucket) or {}).items())
+            bucket_value = exposed_entities.get(bucket) or {}
+            if not isinstance(bucket_value, dict):
+                raise TypeError(
+                    f"exposure bucket {bucket!r} must be a dict, got "
+                    f"{type(bucket_value).__name__}"
+                )
+            items.extend(bucket_value.items())
     else:
         items = list(exposed_entities.items())
+        if items and not any(isinstance(info, dict) for _, info in items):
+            raise TypeError(
+                "flat exposure map values must be dicts with names/areas"
+            )
     for entity_id, info in items:
         if not isinstance(info, dict):
             continue

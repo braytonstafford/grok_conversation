@@ -1516,3 +1516,194 @@ async def test_response_memory_default_remains_off() -> None:
     )
 
     assert RECOMMENDED_RESPONSE_MEMORY is False
+
+
+@pytest.mark.parametrize("memory_on", [False, True], ids=["memory-off", "memory-on"])
+async def test_authenticated_user_turn_awaits_async_get_user(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+    hass_admin_user,
+    memory_on: bool,
+) -> None:
+    """Real context.user_id must not hit un-awaited async_get_user (#85 R4 MF1)."""
+    from custom_components.grok_conversation.const import CONF_SEND_USER_NAME
+    from test_conversation import _completion_response, _streaming_create_mock
+
+    mock_openai_client.responses.create = AsyncMock(
+        return_value=_responses_payload(text="Hi there.", response_id="resp_auth1")
+    )
+    mock_openai_client.chat.completions.create = _streaming_create_mock(
+        [_completion_response(text="Hi there.")]
+    )
+
+    entity = _conversation_entity(hass, mock_config_entry)
+    opts = {
+        **entity._llm_options(),  # noqa: SLF001
+        CONF_RESPONSE_MEMORY: memory_on,
+        CONF_HOME_CONTEXT: False,
+        CONF_LIVE_SEARCH: "off",
+        CONF_INTERACTION_MODE: MODE_CHAT_ONLY,
+        CONF_SEND_USER_NAME: True,
+        CONF_PROMPT: "Greet {{ user_name }} from {{ ha_name }}.",
+    }
+    conv_id = f"conv-mem-auth-{'on' if memory_on else 'off'}"
+
+    chat_log = ChatLog(hass=hass, conversation_id=conv_id)
+    chat_log.async_add_user_content(conversation.UserContent(content="Hello"))
+    user_input = conversation.ConversationInput(
+        text="Hello",
+        context=Context(user_id=hass_admin_user.id),
+        conversation_id=conv_id,
+        device_id=None,
+        satellite_id=None,
+        language="en",
+        agent_id=entity.entity_id,
+    )
+    with patch.object(entity, "_llm_options", return_value=opts):
+        result = await entity._async_handle_message_inner(  # noqa: SLF001
+            user_input, chat_log
+        )
+
+    speech = result.response.speech.get("plain", {}).get("speech") or ""
+    assert "Hi there" in speech
+    if memory_on:
+        kwargs = mock_openai_client.responses.create.await_args.kwargs
+        assert "Mock User" in (kwargs.get("instructions") or "")
+        assert kwargs.get("store") is True
+    else:
+        mock_openai_client.chat.completions.create.assert_awaited()
+
+
+def test_assist_exposure_signature_missing_helper_is_unreliable() -> None:
+    """Missing exposure helper must report ok=False (do not chain)."""
+    from custom_components.grok_conversation import entity as entity_mod
+
+    entity_mod._EXPOSURE_FP_UNAVAILABLE_LOGGED = False
+    with patch.object(entity_mod, "_resolve_get_exposed_entities", return_value=None):
+        sig, ok = entity_mod._assist_exposed_entities_signature(
+            MagicMock(), "conversation"
+        )
+    assert sig == []
+    assert ok is False
+
+
+def test_assist_exposure_signature_bad_shape_is_unreliable() -> None:
+    """Unexpected exposure shapes must not raise; report ok=False."""
+    from custom_components.grok_conversation import entity as entity_mod
+
+    entity_mod._EXPOSURE_FP_UNAVAILABLE_LOGGED = False
+
+    def _bad_shape(_hass, _assistant, include_state=False):
+        return {"entities": "not-a-mapping"}
+
+    with patch.object(
+        entity_mod, "_resolve_get_exposed_entities", return_value=_bad_shape
+    ):
+        sig, ok = entity_mod._assist_exposed_entities_signature(
+            MagicMock(), "conversation"
+        )
+    assert sig == []
+    assert ok is False
+
+    entity_mod._EXPOSURE_FP_UNAVAILABLE_LOGGED = False
+
+    async def _coro_helper(_hass, _assistant, include_state=False):
+        return {}
+
+    with patch.object(
+        entity_mod, "_resolve_get_exposed_entities", return_value=_coro_helper
+    ):
+        sig2, ok2 = entity_mod._assist_exposed_entities_signature(
+            MagicMock(), "conversation"
+        )
+    assert sig2 == []
+    assert ok2 is False
+
+
+async def test_response_memory_skips_chain_when_exposure_unreliable(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Unreliable Assist exposure forces full-history turns (no chain)."""
+    from custom_components.grok_conversation import entity as entity_mod
+
+    mock_openai_client.responses.create = AsyncMock(
+        side_effect=[
+            _responses_payload(text="First.", response_id="resp_unrel1"),
+            _responses_payload(text="Second.", response_id="resp_unrel2"),
+        ]
+    )
+    mock_openai_client.chat.completions.create = AsyncMock(
+        side_effect=AssertionError("Chat Completions must not run with memory on")
+    )
+
+    entity = _conversation_entity(hass, mock_config_entry)
+    opts = _memory_options(
+        {
+            CONF_INTERACTION_MODE: MODE_TOOLS,
+            CONF_LLM_HASS_API: [llm.LLM_API_ASSIST],
+            CONF_HOME_CONTEXT: False,
+        }
+    )
+    store: ResponseMemoryStore = hass.data[DOMAIN][mock_config_entry.entry_id][
+        "response_memory"
+    ]
+    sub_id = entity._response_memory_subentry_id()  # noqa: SLF001
+    # Pre-seed a chainable id that must be cleared when exposure is unreliable.
+    store.put("conv-mem-unrel", "resp_prior", _entity_fp(), subentry_id=sub_id)
+
+    entity_mod._EXPOSURE_FP_UNAVAILABLE_LOGGED = False
+    with patch.object(entity_mod, "_resolve_get_exposed_entities", return_value=None):
+        chat_log = ChatLog(hass=hass, conversation_id="conv-mem-unrel")
+        chat_log.async_add_user_content(conversation.UserContent(content="Hello"))
+        chat_log.llm_api = SimpleNamespace(
+            api_prompt="Static Context: Kitchen",
+            tools=[SimpleNamespace(name="GetLiveContext")],
+            llm_context=SimpleNamespace(assistant="conversation"),
+            custom_serializer=None,
+        )
+        await entity._async_handle_chat_log(  # noqa: SLF001
+            chat_log,
+            model="grok-4.3-latest",
+            options=opts,
+            messages=[
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": "Hello"},
+            ],
+            agent_id=entity.entity_id,
+            service="conversation",
+            fallback_model="",
+            response_memory=True,
+            memory_api_prompt="Static Context: Kitchen",
+            memory_rendered_user_prompt="You are helpful.",
+        )
+
+        chat_log2 = ChatLog(hass=hass, conversation_id="conv-mem-unrel")
+        chat_log2.async_add_user_content(conversation.UserContent(content="Again"))
+        chat_log2.llm_api = chat_log.llm_api
+        await entity._async_handle_chat_log(  # noqa: SLF001
+            chat_log2,
+            model="grok-4.3-latest",
+            options=opts,
+            messages=[
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": "First."},
+                {"role": "user", "content": "Again"},
+            ],
+            agent_id=entity.entity_id,
+            service="conversation",
+            fallback_model="",
+            response_memory=True,
+            memory_api_prompt="Static Context: Kitchen",
+            memory_rendered_user_prompt="You are helpful.",
+        )
+
+    first = mock_openai_client.responses.create.await_args_list[0].kwargs
+    second = mock_openai_client.responses.create.await_args_list[1].kwargs
+    assert first.get("previous_response_id") is None
+    assert second.get("previous_response_id") is None
+    # No chainable id left while exposure remains unreadable.
+    assert store.get("conv-mem-unrel", _entity_fp(), subentry_id=sub_id) is None

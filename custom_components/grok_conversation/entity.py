@@ -188,19 +188,61 @@ def _resolve_get_exposed_entities() -> Any | None:
     )
 
 
-def _assist_exposed_entities_signature(hass: Any, assistant: str | None) -> list[dict[str, str]]:
-    """Sorted Assist exposure signature (ids + names, no live states)."""
+_EXPOSURE_FP_UNAVAILABLE_LOGGED = False
+
+
+def _log_exposure_fingerprint_unavailable(reason: str) -> None:
+    """Log once at DEBUG when Assist exposure cannot be fingerprinted safely."""
+    global _EXPOSURE_FP_UNAVAILABLE_LOGGED
+    if _EXPOSURE_FP_UNAVAILABLE_LOGGED:
+        return
+    _EXPOSURE_FP_UNAVAILABLE_LOGGED = True
+    LOGGER.debug(
+        "Assist exposure fingerprint unavailable (%s); "
+        "response memory will not chain until exposure can be read",
+        reason,
+    )
+
+
+def _assist_exposed_entities_signature(
+    hass: Any, assistant: str | None
+) -> tuple[list[dict[str, str]], bool]:
+    """Sorted Assist exposure signature (ids + names, no live states).
+
+    Returns ``(signature, ok)``. When ``ok`` is False the caller must not
+    chain (full-history turn) — the helper is missing, returned an unexpected
+    shape/coroutine, or raised. No Assist API (``assistant`` is None) is
+    treated as OK with an empty signature.
+    """
     if not assistant:
-        return []
+        return [], True
     get_exposed = _resolve_get_exposed_entities()
     if get_exposed is None:
-        return []
+        _log_exposure_fingerprint_unavailable("exposure helper not found")
+        return [], False
     try:
         exposed = get_exposed(hass, assistant, include_state=False)
+        if inspect.iscoroutine(exposed):
+            exposed.close()
+            _log_exposure_fingerprint_unavailable(
+                "exposure helper returned a coroutine"
+            )
+            return [], False
+        if inspect.isawaitable(exposed):
+            _log_exposure_fingerprint_unavailable(
+                "exposure helper returned an awaitable"
+            )
+            return [], False
+        if not isinstance(exposed, dict):
+            _log_exposure_fingerprint_unavailable(
+                f"unexpected exposure type {type(exposed).__name__}"
+            )
+            return [], False
+        return stable_exposed_entities_signature(exposed), True
     except Exception:  # noqa: BLE001 — fingerprint must not break the turn
-        LOGGER.debug("Unable to read Assist exposure for memory fingerprint", exc_info=True)
-        return []
-    return stable_exposed_entities_signature(exposed)
+        _log_exposure_fingerprint_unavailable("exposure helper raised or bad shape")
+        LOGGER.debug("Assist exposure fingerprint error detail", exc_info=True)
+        return [], False
 
 
 def _memory_assistant_id(chat_log: conversation.ChatLog) -> str | None:
@@ -1865,14 +1907,14 @@ class GrokBaseLLMEntity(Entity):
         memory_subentry = self._response_memory_subentry_id()
         # Fingerprint raw config + Assist exposure ids/names (not states) +
         # caller extra_system_prompt. Never hash rendered instructions or
-        # live entity state (#85).
-        exposed_sig = (
-            _assist_exposed_entities_signature(
+        # live entity state (#85). When exposure cannot be read reliably,
+        # refuse to chain (full-history turn) rather than silently continue.
+        exposure_ok = True
+        exposed_sig: list[dict[str, str]] = []
+        if use_memory:
+            exposed_sig, exposure_ok = _assist_exposed_entities_signature(
                 self.hass, _memory_assistant_id(chat_log)
             )
-            if use_memory
-            else []
-        )
         memory_fp = (
             _responses_memory_fingerprint_from_options(
                 model=model,
@@ -1890,13 +1932,15 @@ class GrokBaseLLMEntity(Entity):
             isinstance(p, dict) and p.get("type") == "input_file"
             for p in (attachment_parts or [])
         )
+        # Unreliable exposure: never leave/reuse a chainable id.
+        memory_chainable = bool(exposure_ok) and not turn_had_documents
         chained_from_memory = False
         if (
             use_memory
             and memory_store is not None
             and chat_log.conversation_id
         ):
-            if turn_had_documents:
+            if not memory_chainable:
                 memory_store.clear(
                     chat_log.conversation_id, subentry_id=memory_subentry
                 )
@@ -2031,9 +2075,9 @@ class GrokBaseLLMEntity(Entity):
                 and memory_store is not None
                 and chat_log.conversation_id
             ):
-                if turn_had_documents:
-                    # Files API uploads are deleted when the turn ends; do not
-                    # leave a chainable id that would reference deleted files.
+                if not memory_chainable:
+                    # Documents (deleted Files API ids) or unreliable Assist
+                    # exposure — never leave a chainable id.
                     memory_store.clear(
                         chat_log.conversation_id, subentry_id=memory_subentry
                     )

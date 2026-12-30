@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import Any, Literal
 
 import openai
@@ -316,7 +317,16 @@ class OpenAIConversationEntity(
 
         return "\n".join(parts)
 
-    def _build_persona_context(
+    async def _async_get_auth_user(self, user_id: str | None) -> Any | None:
+        """Load an auth user, awaiting ``async_get_user`` when it is a coroutine."""
+        if not user_id or not self.hass.auth:
+            return None
+        user = self.hass.auth.async_get_user(user_id)
+        if inspect.isawaitable(user):
+            user = await user
+        return user
+
+    async def _build_persona_context(
         self, user_input: conversation.ConversationInput
     ) -> str:
         """Voice-style and user-name hints (not required for search grounding)."""
@@ -327,7 +337,7 @@ class OpenAIConversationEntity(
             parts.append(VOICE_OPTIMIZED_SUFFIX.strip())
 
         if options.get(CONF_SEND_USER_NAME, RECOMMENDED_SEND_USER_NAME):
-            name = self._resolve_user_name(user_input)
+            name = await self._async_resolve_user_name(user_input)
             if name:
                 parts.append(
                     f"The current user is named {name}. Address them by name when natural."
@@ -335,7 +345,7 @@ class OpenAIConversationEntity(
 
         return "\n".join(parts)
 
-    def _build_extra_system_prompt(
+    async def _build_extra_system_prompt(
         self,
         user_input: conversation.ConversationInput,
         *,
@@ -345,7 +355,7 @@ class OpenAIConversationEntity(
         parts = [
             p
             for p in (
-                self._build_persona_context(user_input),
+                await self._build_persona_context(user_input),
                 self._build_factual_context(
                     user_input, volatile_home_context=volatile_home_context
                 ),
@@ -354,7 +364,7 @@ class OpenAIConversationEntity(
         ]
         return "\n".join(parts)
 
-    def _render_configured_prompt(
+    async def _async_render_configured_prompt(
         self,
         user_input: conversation.ConversationInput,
         options: dict[str, Any],
@@ -364,16 +374,16 @@ class OpenAIConversationEntity(
         """Render the configured Jinja prompt the same way HA's chat log does.
 
         Used so chained memory turns can deliver the current rendered output
-        without parsing the joined system prompt (#85 SF1).
+        without parsing the joined system prompt (#85 SF1). Only called when
+        response memory is enabled.
         """
         prompt = options.get(CONF_PROMPT) or llm.DEFAULT_INSTRUCTIONS_PROMPT
         user_name: str | None = None
         context = user_input.context
         user_id = getattr(context, "user_id", None) if context else None
-        if user_id and self.hass.auth:
-            user = self.hass.auth.async_get_user(user_id)
-            if user and user.name:
-                user_name = user.name
+        user = await self._async_get_auth_user(user_id)
+        if user and getattr(user, "name", None):
+            user_name = user.name
         try:
             return template.Template(str(prompt), self.hass).async_render(
                 {
@@ -387,7 +397,7 @@ class OpenAIConversationEntity(
             LOGGER.warning("Error rendering configured prompt for memory: %s", err)
             return str(prompt)
 
-    def _resolve_user_name(
+    async def _async_resolve_user_name(
         self, user_input: conversation.ConversationInput
     ) -> str | None:
         """Best-effort user display name from person entity or HA user."""
@@ -397,8 +407,8 @@ class OpenAIConversationEntity(
             for state in self.hass.states.async_all("person"):
                 if state.attributes.get("user_id") == user_id:
                     return state.attributes.get("friendly_name") or state.name
-            user = self.hass.auth.async_get_user(user_id) if self.hass.auth else None
-            if user and user.name:
+            user = await self._async_get_auth_user(user_id)
+            if user and getattr(user, "name", None):
                 return user.name
         return None
 
@@ -572,7 +582,7 @@ class OpenAIConversationEntity(
         # system text). Still attached on the first-turn system prompt; chained
         # memory turns receive it as a system input item (#85).
         volatile_home = self._build_volatile_home_context()
-        extra = self._build_extra_system_prompt(
+        extra = await self._build_extra_system_prompt(
             user_input, volatile_home_context=volatile_home
         )
         user_extra = user_input.extra_system_prompt or ""
@@ -580,8 +590,16 @@ class OpenAIConversationEntity(
         memory_presearch_brief: str | None = None
 
         llm_context = user_input.as_llm_context(DOMAIN)
-        rendered_user_prompt = self._render_configured_prompt(
-            user_input, options, llm_context=llm_context
+        response_memory = bool(
+            options.get(CONF_RESPONSE_MEMORY, RECOMMENDED_RESPONSE_MEMORY)
+        )
+        # Only render for memory chaining — avoids auth lookups when memory is off.
+        rendered_user_prompt = (
+            await self._async_render_configured_prompt(
+                user_input, options, llm_context=llm_context
+            )
+            if response_memory
+            else None
         )
         try:
             await chat_log.async_provide_llm_data(
@@ -627,7 +645,7 @@ class OpenAIConversationEntity(
 
         # Prefix username on latest user message when enabled
         if options.get(CONF_SEND_USER_NAME, RECOMMENDED_SEND_USER_NAME):
-            name = self._resolve_user_name(user_input)
+            name = await self._async_resolve_user_name(user_input)
             if name and messages:
                 for i in range(len(messages) - 1, -1, -1):
                     if messages[i].get("role") == "user":
@@ -657,9 +675,6 @@ class OpenAIConversationEntity(
 
         code_interpreter = bool(
             options.get(CONF_CODE_INTERPRETER, RECOMMENDED_CODE_INTERPRETER)
-        )
-        response_memory = bool(
-            options.get(CONF_RESPONSE_MEMORY, RECOMMENDED_RESPONSE_MEMORY)
         )
         use_inline = bool(
             live_search
@@ -763,7 +778,7 @@ class OpenAIConversationEntity(
             # Always attach persona/voice on the search pass (#32) — previously
             # skipped whenever HA tools were present, which made Assist sound
             # like a recap bot.
-            persona = self._build_persona_context(user_input)
+            persona = await self._build_persona_context(user_input)
             if persona:
                 search_system.append(persona)
             if user_extra:
