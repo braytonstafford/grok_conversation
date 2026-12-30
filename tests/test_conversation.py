@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import openai
+import pytest
 import voluptuous as vol
 from homeassistant.components import conversation
 from homeassistant.components.conversation.chat_log import ChatLog
@@ -766,3 +768,221 @@ async def test_control_feature_does_not_break_tool_calling(
 
     assert tool.calls == [{"action": "turn_on"}]
     assert mock_openai_client.chat.completions.create.await_count == 2
+
+
+def _formatted_log_record(record: logging.LogRecord) -> str:
+    """Include exception text so INFO+ redaction checks cover tracebacks."""
+    message = record.getMessage()
+    if record.exc_info:
+        message = f"{message}\n{logging.Formatter().formatException(record.exc_info)}"
+    return message
+
+
+def _assert_absent_at_info_or_above(
+    caplog: pytest.LogCaptureFixture, *forbidden: str
+) -> None:
+    """Assert none of ``forbidden`` appear in any INFO+ record (any logger)."""
+    for record in caplog.records:
+        if record.levelno < logging.INFO:
+            continue
+        text = _formatted_log_record(record)
+        for needle in forbidden:
+            assert needle not in text, (
+                f"{needle!r} leaked at {record.levelname} from {record.name}: "
+                f"{text!r}"
+            )
+
+
+async def test_conversation_turn_does_not_log_user_text_at_info(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """INFO turn logs keep metadata only; user/reply text stay off INFO+ (#81)."""
+    secret = "SECRET_USER_PHRASE_do_not_log_at_info"
+    reply = "SECRET_MODEL_REPLY_do_not_log_at_info"
+    device_id = "device-privacy-test"
+
+    await _reload_with_options(
+        hass,
+        mock_config_entry,
+        mock_openai_client,
+        **{CONF_INTERACTION_MODE: MODE_CHAT_ONLY},
+    )
+
+    mock_openai_client.chat.completions.create = _streaming_create_mock(
+        [_completion_response(reply)]
+    )
+
+    entity = _conversation_entity(hass, mock_config_entry)
+    chat_log = ChatLog(hass=hass, conversation_id="conv-privacy-log")
+    user_input = conversation.ConversationInput(
+        text=secret,
+        context=Context(),
+        conversation_id="conv-privacy-log",
+        device_id=device_id,
+        satellite_id=None,
+        language="en",
+        agent_id=entity.entity_id,
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        result = await entity._async_handle_message_inner(  # noqa: SLF001
+            user_input, chat_log
+        )
+
+    speech = result.response.speech.get("plain", {}).get("speech") or ""
+    assert reply in speech
+
+    info_plus = "\n".join(
+        _formatted_log_record(record)
+        for record in caplog.records
+        if record.levelno >= logging.INFO
+    )
+    debug_text = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.DEBUG
+        and record.name.startswith("custom_components.grok_conversation")
+    )
+
+    assert "Grok handling message" in info_plus
+    assert f"mode={MODE_CHAT_ONLY}" in info_plus
+    assert f"device_id={device_id}" in info_plus
+    _assert_absent_at_info_or_above(caplog, secret, reply)
+    assert secret in debug_text
+
+
+async def test_pipeline_turn_does_not_log_user_text_at_info(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Pipeline short-circuit keeps user/reply text off INFO+ (#81)."""
+    from homeassistant.helpers import intent
+
+    secret = "SECRET_PIPELINE_PHRASE_do_not_log_at_info"
+    reply = "SECRET_PIPELINE_REPLY_do_not_log_at_info"
+    device_id = "device-pipeline-privacy"
+
+    await _reload_with_options(
+        hass,
+        mock_config_entry,
+        mock_openai_client,
+        **{CONF_INTERACTION_MODE: MODE_PIPELINE},
+    )
+
+    entity = _conversation_entity(hass, mock_config_entry)
+    chat_log = ChatLog(hass=hass, conversation_id="conv-privacy-pipeline")
+    user_input = conversation.ConversationInput(
+        text=secret,
+        context=Context(),
+        conversation_id="conv-privacy-pipeline",
+        device_id=device_id,
+        satellite_id=None,
+        language="en",
+        agent_id=entity.entity_id,
+    )
+
+    intent_response = intent.IntentResponse(language="en")
+    intent_response.async_set_speech(reply)
+    piped = conversation.ConversationResult(
+        response=intent_response,
+        conversation_id="conv-privacy-pipeline",
+    )
+
+    caplog.clear()
+    with (
+        caplog.at_level(logging.DEBUG),
+        patch.object(entity, "_try_pipeline", AsyncMock(return_value=piped)),
+    ):
+        result = await entity._async_handle_message_inner(  # noqa: SLF001
+            user_input, chat_log
+        )
+
+    speech = result.response.speech.get("plain", {}).get("speech") or ""
+    assert reply in speech
+    assert mock_openai_client.chat.completions.create.await_count == 0
+
+    info_plus = "\n".join(
+        _formatted_log_record(record)
+        for record in caplog.records
+        if record.levelno >= logging.INFO
+    )
+    debug_text = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.DEBUG
+        and record.name.startswith("custom_components.grok_conversation")
+    )
+
+    assert "Grok handling message" in info_plus
+    assert f"mode={MODE_PIPELINE}" in info_plus
+    assert f"device_id={device_id}" in info_plus
+    _assert_absent_at_info_or_above(caplog, secret, reply)
+    assert secret in debug_text
+
+
+async def test_sqlite_rendered_query_not_logged_at_info(
+    hass: HomeAssistant,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path,
+) -> None:
+    """SQLite executor logs query length at INFO; full SQL stays on DEBUG (#81)."""
+    import sqlite3
+
+    from custom_components.grok_conversation.helpers import SqliteFunctionExecutor
+
+    secret = "SECRET_SQL_QUERY_do_not_log_at_info"
+    db_path = tmp_path / "privacy.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        conn.execute("INSERT INTO items (name) VALUES ('ok')")
+        conn.commit()
+
+    executor = SqliteFunctionExecutor()
+    user_input = conversation.ConversationInput(
+        text="unused",
+        context=Context(),
+        conversation_id="conv-sqlite-privacy",
+        device_id=None,
+        satellite_id=None,
+        language="en",
+        agent_id="conversation.test",
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        rows = await executor.execute(
+            hass,
+            {
+                "query": f"SELECT id FROM items WHERE name != '{secret}'",
+                "db_url": f"file:{db_path}?mode=ro",
+                "single": True,
+            },
+            {},
+            user_input,
+            [],
+        )
+
+    assert rows == {"id": 1}
+
+    info_plus = "\n".join(
+        _formatted_log_record(record)
+        for record in caplog.records
+        if record.levelno >= logging.INFO
+    )
+    debug_text = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.DEBUG
+        and record.name.startswith("custom_components.grok_conversation")
+    )
+
+    assert "Rendered query" in info_plus
+    assert "chars" in info_plus
+    _assert_absent_at_info_or_above(caplog, secret)
+    assert secret in debug_text
