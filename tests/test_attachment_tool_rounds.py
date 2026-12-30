@@ -575,7 +575,7 @@ async def test_fallback_after_readonly_tool_keeps_image(
     mock_openai_client.chat.completions.create = _streaming_create_mock(
         [
             _completion_response(
-                tool_calls=[_tool_call("GetLiveContext", "{}")]
+                tool_calls=[_tool_call(tool.name, "{}")]
             ),
             openai.APIError(
                 message="boom after read-only tool",

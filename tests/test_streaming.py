@@ -651,7 +651,7 @@ async def test_mid_stream_httpx_disconnect_falls_back_after_readonly(
     mock_openai_client.chat.completions.create = _streaming_create_mock(
         [
             _completion_response(
-                tool_calls=[_tool_call("GetLiveContext", "{}")]
+                tool_calls=[_tool_call(tool.name, "{}")]
             ),
             failing,
             _completion_response("Fallback after disconnect."),

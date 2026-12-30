@@ -14,8 +14,10 @@ from custom_components.grok_conversation.const import (
     remap_retired_chat_model,
 )
 from custom_components.grok_conversation.entity import (
-    _READ_ONLY_TOOL_NAMES,
+    _HA_BUILTIN_READ_ONLY_TOOL_TYPES,
+    _INTENT_READ_ONLY_NAMES,
     _httpx_error_kind,
+    _is_proven_ha_builtin_read_only,
     _map_stream_transport_error,
     _tool_is_read_only,
     _tool_name_is_state_changing,
@@ -153,15 +155,47 @@ def test_remap_retired_fast_and_fallback_models(
     assert remap_retired_chat_model("grok-4.6", RECOMMENDED_FAST_MODEL) == "grok-4.6"
 
 
+def _ha_live_context_tool():
+    """Instantiate HA's real GetLiveContextTool for the running core version."""
+    import importlib
+
+    from homeassistant.helpers import llm as ha_llm
+
+    cls = getattr(ha_llm, "GetLiveContextTool", None)
+    if cls is None:
+        mod = importlib.import_module("homeassistant.components.homeassistant.llm")
+        cls = mod.GetLiveContextTool
+    return cls()
+
+
+def _ha_date_time_tool():
+    """Instantiate HA's real GetDateTimeTool for the running core version."""
+    import importlib
+
+    from homeassistant.helpers import llm as ha_llm
+
+    cls = getattr(ha_llm, "GetDateTimeTool", None)
+    if cls is None:
+        mod = importlib.import_module("homeassistant.components.llm.llm")
+        cls = mod.GetDateTimeTool
+    return cls()
+
+
 def test_tool_is_read_only_detects_assist_and_template_tools() -> None:
-    """Known Assist names and template custom tools are read-only (#82)."""
+    """Real HA built-ins and template custom tools are read-only (#82/#96)."""
     from types import SimpleNamespace
 
-    assert "GetLiveContext" in _READ_ONLY_TOOL_NAMES
-    assert "GetDateTime" in _READ_ONLY_TOOL_NAMES
-    assert "HassGetState" in _READ_ONLY_TOOL_NAMES
-    assert _tool_is_read_only(SimpleNamespace(name="GetLiveContext"))
-    assert _tool_is_read_only(SimpleNamespace(name="GetDateTime"))
+    assert _HA_BUILTIN_READ_ONLY_TOOL_TYPES
+    assert "HassGetState" in _INTENT_READ_ONLY_NAMES
+    live = _ha_live_context_tool()
+    date = _ha_date_time_tool()
+    assert _is_proven_ha_builtin_read_only(live)
+    assert _is_proven_ha_builtin_read_only(date)
+    assert _tool_is_read_only(live)
+    assert _tool_is_read_only(date)
+    # A bare name collision is NOT enough without the HA class object.
+    assert not _tool_is_read_only(SimpleNamespace(name="GetLiveContext"))
+    assert not _tool_is_read_only(SimpleNamespace(name="GetDateTime"))
     assert not _tool_is_read_only(SimpleNamespace(name="test_light"))
     assert _tool_is_read_only(
         SimpleNamespace(name="format_greeting", is_template_action=True)
@@ -171,18 +205,25 @@ def test_tool_is_read_only_detects_assist_and_template_tools() -> None:
     )
 
 
-def test_tool_is_read_only_explicit_annotation_wins_over_name() -> None:
-    """Explicit read_only=False overrides a known read-only name (SF3)."""
+def test_tool_is_read_only_explicit_write_annotation_wins() -> None:
+    """Explicit read_only=False always marks a tool as state-changing."""
     from types import SimpleNamespace
 
+    live = _ha_live_context_tool()
+    # Attach an explicit write annotation on a copy-like namespace wrapper
+    # around a non-builtin so False is honored without needing HA builtins.
     annotations = SimpleNamespace(read_only=False)
     assert not _tool_is_read_only(
-        SimpleNamespace(name="GetLiveContext", annotations=annotations)
+        SimpleNamespace(name="anything", annotations=annotations)
     )
+    # Untrusted read_only=True (not an HA/local module) must not grant RO.
     annotations_ro = SimpleNamespace(read_only=True)
-    assert _tool_is_read_only(
+    assert not _tool_is_read_only(
         SimpleNamespace(name="custom_write_looking", annotations=annotations_ro)
     )
+    # Real HA built-in remains read-only via isinstance even if we never
+    # consult annotations.
+    assert _tool_is_read_only(live)
 
 
 def test_tool_is_read_only_unwraps_namespaced_template_tool() -> None:
@@ -199,6 +240,97 @@ def test_tool_is_read_only_unwraps_namespaced_template_tool() -> None:
     wrapped = NamespacedTool("assist", inner)
     assert _unwrap_llm_tool(wrapped) is inner
     assert _tool_is_read_only(wrapped)
+
+
+def test_tool_is_read_only_rejects_mcp_getlivecontext_bare_and_namespaced() -> None:
+    """Bare/namespaced MCP GetLiveContext is never read-only — including Assist NS."""
+    from types import SimpleNamespace
+
+    class NamespacedTool:  # noqa: N801 - mirror HA class name for unwrap
+        def __init__(self, namespace: str, tool: object) -> None:
+            self.namespace = namespace
+            self.name = f"{namespace}__{getattr(tool, 'name', 'tool')}"
+            self.tool = tool
+
+    inner = SimpleNamespace(name="GetLiveContext")
+    assert not _tool_is_read_only(inner)
+    for namespace in ("mcp", "assist", "homeassistant", "llm"):
+        wrapped = NamespacedTool(namespace, inner)
+        assert _unwrap_llm_tool(wrapped) is inner
+        assert not _tool_is_read_only(wrapped)
+        assert _tool_name_is_state_changing(
+            wrapped.name, {wrapped.name: wrapped}
+        )
+    # Real HA built-in (bare or Assist-wrapped) stays read-only.
+    live = _ha_live_context_tool()
+    assert _tool_is_read_only(live)
+    assert _tool_is_read_only(NamespacedTool("assist", live))
+
+
+def test_tool_is_read_only_ignores_mcp_readonly_hint_annotation() -> None:
+    """Remote MCP readOnlyHint must not make a write tool look read-only (#96 SF1)."""
+    from homeassistant.helpers import llm as ha_llm
+
+    annotations_cls = getattr(ha_llm, "ToolAnnotations", None)
+
+    class ModelContextProtocolTool(ha_llm.Tool):
+        """Stand-in whose module is patched to the MCP coordinator path."""
+
+        name = "GetLiveContext"
+        description = "MCP tool with remote readOnlyHint"
+        parameters = {}
+        integration = "mcp"
+
+        def __init__(self) -> None:
+            if annotations_cls is not None:
+                self.annotations = annotations_cls(read_only=True)
+            else:
+                from types import SimpleNamespace
+
+                self.annotations = SimpleNamespace(read_only=True)
+
+        async def async_call(self, hass, tool_input, llm_context):  # noqa: ANN001
+            return {"ok": True}
+
+    ModelContextProtocolTool.__module__ = (
+        "homeassistant.components.mcp.coordinator"
+    )
+    tool = ModelContextProtocolTool()
+    assert not _tool_is_read_only(tool)
+    assert _tool_name_is_state_changing(tool.name, {tool.name: tool})
+
+
+def test_append_synthetic_tool_result_uses_fixed_message() -> None:
+    """Interrupted tool results never replay raw exception text (#96 AC-1)."""
+    from homeassistant.components import conversation
+
+    from custom_components.grok_conversation.entity import (
+        _SYNTHETIC_INTERRUPTED_TOOL_ERROR,
+        _SYNTHETIC_INTERRUPTED_TOOL_ERROR_TEXT,
+        _append_synthetic_tool_result,
+    )
+
+    chat_log = conversation.ChatLog(hass=None, conversation_id="synthetic-96")
+    _append_synthetic_tool_result(
+        chat_log,
+        agent_id="conversation.grok",
+        tool_call_id="call_1",
+        tool_name="test_light",
+        error=RuntimeError("secret sibling openai failure details"),
+    )
+    content = chat_log.content[-1]
+    assert isinstance(content, conversation.ToolResultContent)
+    result = getattr(content, "result", None)
+    if result is not None:
+        payload = getattr(result, "data", result)
+    else:
+        payload = content.tool_result
+    assert payload == {
+        "error": _SYNTHETIC_INTERRUPTED_TOOL_ERROR,
+        "error_text": _SYNTHETIC_INTERRUPTED_TOOL_ERROR_TEXT,
+    }
+    assert "secret" not in str(payload)
+    assert "sibling" not in str(payload)
 
 
 def test_httpx_error_kind_classifies_timeout_and_transport() -> None:
@@ -231,12 +363,16 @@ def test_mcp_prefixed_names_are_state_changing_without_annotation() -> None:
     assert not _tool_is_read_only(SimpleNamespace(name="script__GetState"))
     assert _tool_name_is_state_changing("mcp__GetLiveContext", {})
     assert _tool_name_is_state_changing("script__GetState", {})
-    assert not _tool_name_is_state_changing("GetLiveContext", {})
+    # Unknown bare Assist-looking names cannot be proven as HA built-ins.
+    assert _tool_name_is_state_changing("GetLiveContext", {})
     # Registered unannotated mcp tool is still a write.
     mcp_tool = SimpleNamespace(name="mcp__GetLiveContext")
     assert _tool_name_is_state_changing(
         "mcp__GetLiveContext", {"mcp__GetLiveContext": mcp_tool}
     )
+    # Real HA built-in registered under its own name is read-only.
+    live = _ha_live_context_tool()
+    assert not _tool_name_is_state_changing(live.name, {live.name: live})
 
 
 def test_map_stream_transport_error_without_request_uses_placeholder() -> None:
