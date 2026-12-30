@@ -1087,6 +1087,83 @@ async def test_unstructured_document_tool_loop_omits_text_format(
         assert call.kwargs.get("text") is None
 
 
+async def test_unstructured_document_keeps_tools_after_text_and_tool_call(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+    ai_task_entity_id: str,
+    tmp_path: Path,
+) -> None:
+    """Unstructured Responses follow-up omits text and keeps tools (#83 SF1)."""
+    tool = _RecordingTool()
+    entity = _ai_task_entity(hass, ai_task_entity_id)
+    pdf_path = tmp_path / "notes-with-text.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4\n%notes-with-text")
+
+    mock_openai_client.files.create = AsyncMock(
+        return_value=MagicMock(id="file_unstruct_text", bytes=pdf_path.stat().st_size)
+    )
+    mock_openai_client.responses.create = AsyncMock(
+        side_effect=[
+            _responses_like(
+                "Checking the light before summarizing…",
+                function_calls=[
+                    {
+                        "call_id": "call_1",
+                        "name": "test_light",
+                        "arguments": '{"action":"status"}',
+                    }
+                ],
+                response_id="resp_ut1",
+            ),
+            _responses_like(
+                "PDF summary: all clear.",
+                response_id="resp_ut2",
+            ),
+        ]
+    )
+    mock_openai_client.chat.completions.create = AsyncMock(
+        side_effect=AssertionError("document turns must use Responses")
+    )
+
+    chat_log = ChatLog(hass=hass, conversation_id="ai-task-unstruct-text-doc")
+    chat_log.llm_api = _mock_llm_api(hass, tool)
+    attachment = MagicMock()
+    attachment.mime_type = "application/pdf"
+    attachment.path = pdf_path
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="Summarize after checking", attachments=[attachment])
+    )
+
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log,
+        model="grok-4.3-latest",
+        options={CONF_CHAT_MODEL: "grok-4.3-latest", CONF_FALLBACK_MODEL: ""},
+        messages=[
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Summarize after checking"},
+        ],
+        agent_id=entity.entity_id,
+        service="ai_task",
+        fallback_model="",
+    )
+
+    assert tool.calls == [{"action": "status"}]
+    assert mock_openai_client.responses.create.await_count == 2
+    follow_up = mock_openai_client.responses.create.await_args_list[1].kwargs
+    assert follow_up.get("text") is None
+    assert follow_up.get("tools")
+    assert any(
+        (t.get("name") if isinstance(t, dict) else None) == "test_light"
+        for t in follow_up["tools"]
+    )
+    assert any(
+        isinstance(c, conversation.AssistantContent)
+        and c.content == "PDF summary: all clear."
+        for c in chat_log.content
+    )
+
+
 async def test_structured_chat_completions_keeps_response_format_after_tool(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
