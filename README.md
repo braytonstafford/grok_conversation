@@ -326,6 +326,8 @@ Do not install both plugins in one environment — they supply overlapping fixtu
 
 ## Version
 
+**Unreleased** — Treat aiohttp `TimeoutError` like other voice network failures (#79): the setup Voice probe returns unavailable and logs a warning so conversation / AI Task / TTS / STT still load; unary TTS and STT wrap timeouts as `XAIVoiceError` (streaming TTS fallback unchanged). `asyncio.CancelledError` is not swallowed.
+
 **Unreleased** — Don't log conversation user text at INFO (#81): Assist turn logs keep mode/device_id metadata at INFO and move the user message (and sqlite rendered-query text) to DEBUG.
 
 **Unreleased** — CI latest leg moves to Home Assistant 2026.12.4 with official `pytest-homeassistant` 2026.12.4 (pins match HA package constraints, including `openai==3.26.0`). Keep the `ha-2026.7` PHACC leg. Dual-plugin-safe test imports (detect via importlib; fail if both plugins are installed); AI Task evaluate tests require real HA types on the latest leg (`GROK_REQUIRE_EVALUATE_TYPES`). Pytest installs against each HA version’s `package_constraints.txt` and asserts the expected HA version. Tests use a writable `hass_tmp_config_dir` so HA 2026.12 TTS cache init can create its `tts/` folder. Grouped Dependabot for pip + GitHub Actions (no auto-merge; PHACC ignored so the min leg stays on 2026.7).
