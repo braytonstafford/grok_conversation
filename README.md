@@ -69,7 +69,8 @@ Opt-in per conversation subentry (**Configure → Server-side conversation memor
 - Compatible with HA tool calls, in-loop Live Search, code interpreter, and Assist streaming — those still use the Responses loop; memory only changes how history is continued across turns.
 - **Document / PDF turns** upload Files API ids that are deleted when the turn ends, so those turns do **not** leave a chainable id (the next turn does a full replay).
 - If the stored id is expired or rejected, Assist clears it and retries **once** with a full history replay (the retry does not consume a tool-iteration slot).
-- The stored id is cleared when the **model**, configured system prompt, or tool definitions/filters change (fingerprint mismatch), including auto model routing between turns. Volatile **home context** (local time, person presence, weather) is excluded from the fingerprint so minute-to-minute or presence changes do not break the chain; follow-up turns still send the current instructions so that context reaches the model (#85).
+- The stored id is cleared when the **model**, configured system prompt, tool definitions/filters, or the home-context **setting** change (fingerprint mismatch), including auto model routing between turns. Generated volatile context — integration home context (local time, person presence, weather), HA’s own date/time line when Assist/`GetDateTime` is absent, and per-turn pre-search briefs — is excluded from the fingerprint. Because xAI rejects `instructions` together with `previous_response_id`, follow-up turns omit `instructions` and deliver that fresh volatile context as a **system input item** for the turn (#85).
+- **Caveat:** user Jinja in the configured prompt that renders `now()` or live sensor states still participates in the fingerprint and can reset the chain. Generated person/weather values are flattened to a single line so a newline in an attribute cannot escape the marked block.
 - `store=true` is sent only when this option is on; with the option off, Responses requests omit `store` (unchanged from prior behavior).
 
 ### Custom tools (YAML)
@@ -328,7 +329,7 @@ Do not install both plugins in one environment — they supply overlapping fixtu
 
 ## Version
 
-**Unreleased** — Server-side conversation memory no longer resets when only the time/date or home-state context changes; the fingerprint ignores volatile home-context lines while follow-up turns still send current instructions to the model. Changing the configured prompt, model, or tools still starts a new chain (#85).
+**Unreleased** — Server-side conversation memory no longer resets when only generated time/date or home-state context changes (including HA’s second-resolution date/time line and per-turn pre-search briefs). The fingerprint removes only integration-marked volatile blocks and HA’s known date/time template output — not free-text prefixes — and includes the home-context setting. Chained turns omit `instructions` (unsupported with `previous_response_id` on xAI) and deliver fresh volatile context as a system input item. Changing the configured prompt, model, or tools still starts a new chain; user Jinja that renders dynamic values can still reset memory (#85).
 
 **Unreleased** — Keep conversation image/file attachments on every Chat Completions round after tool calls (streaming and non-streaming), including when the user message content is already a list; Responses document turns continue to chain the uploaded file via `previous_response_id` (or keep it on id-less replay) (#84).
 

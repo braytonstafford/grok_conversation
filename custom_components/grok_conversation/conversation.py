@@ -24,6 +24,11 @@ from .api_helpers import (
     search_filters_from_options,
     should_use_live_search,
 )
+from .response_memory import (
+    flatten_generated_value,
+    wrap_presearch_brief,
+    wrap_volatile_context,
+)
 from .const import (
     CONF_AUTO_MODEL_ROUTING,
     CONF_CHAT_MODEL,
@@ -219,6 +224,63 @@ class OpenAIConversationEntity(
             return text
         return fallback
 
+    def _build_volatile_home_context(self) -> str | None:
+        """Build time / presence / weather for the current turn.
+
+        Values are flattened to a single line so a newline in a person name or
+        weather attribute cannot escape the marked volatile block and reset
+        server-side memory (#85). Returns ``None`` when home context is off.
+        When on, always emits presence/weather lines (including explicit
+        ``(none)``) so a chained turn can replace earlier stored values.
+        """
+        options = self._llm_options()
+        if not options.get(CONF_HOME_CONTEXT, RECOMMENDED_HOME_CONTEXT):
+            return None
+
+        parts: list[str] = []
+        now = dt_util.now()
+        parts.append(
+            f"Current local time: {now.strftime('%A %Y-%m-%d %H:%M')}."
+        )
+        people: list[str] = []
+        for state in self.hass.states.async_all("person"):
+            name = flatten_generated_value(
+                state.attributes.get("friendly_name", state.entity_id)
+            )
+            people.append(
+                f"{name}={flatten_generated_value(state.state)}"
+            )
+        if people:
+            parts.append("Person presence: " + ", ".join(people[:12]) + ".")
+        else:
+            parts.append("Person presence: (none).")
+        weather = next(
+            (
+                s
+                for s in self.hass.states.async_all("weather")
+                if s.state not in ("unavailable", "unknown")
+            ),
+            None,
+        )
+        if weather:
+            temp = weather.attributes.get("temperature")
+            unit = flatten_generated_value(
+                weather.attributes.get("temperature_unit", "")
+            )
+            state_text = flatten_generated_value(weather.state)
+            entity_id = flatten_generated_value(weather.entity_id)
+            temp_bit = (
+                f", {flatten_generated_value(temp)}{unit}"
+                if temp is not None
+                else ""
+            )
+            parts.append(
+                f"Weather entity {entity_id}: {state_text}{temp_bit}."
+            )
+        else:
+            parts.append("Weather: (none).")
+        return "\n".join(parts)
+
     def _build_factual_context(
         self, user_input: conversation.ConversationInput
     ) -> str:
@@ -226,7 +288,9 @@ class OpenAIConversationEntity(
 
         Always attach this to the search pass even when HA tools are present
         (#27). Persona/voice bits are built separately and also attached on
-        the search pass (#32).
+        the search pass (#32). Volatile home/time lines are wrapped in
+        integration-controlled markers so response-memory fingerprinting can
+        exclude them without prefix-matching user text (#85).
         """
         options = self._llm_options()
         parts: list[str] = []
@@ -242,34 +306,9 @@ class OpenAIConversationEntity(
             if tz:
                 parts.append(f"Home Assistant timezone: {tz}.")
 
-        if options.get(CONF_HOME_CONTEXT, RECOMMENDED_HOME_CONTEXT):
-            now = dt_util.now()
-            parts.append(
-                f"Current local time: {now.strftime('%A %Y-%m-%d %H:%M')}."
-            )
-            people = []
-            for state in self.hass.states.async_all("person"):
-                people.append(
-                    f"{state.attributes.get('friendly_name', state.entity_id)}={state.state}"
-                )
-            if people:
-                parts.append("Person presence: " + ", ".join(people[:12]) + ".")
-            weather = next(
-                (
-                    s
-                    for s in self.hass.states.async_all("weather")
-                    if s.state not in ("unavailable", "unknown")
-                ),
-                None,
-            )
-            if weather:
-                temp = weather.attributes.get("temperature")
-                unit = weather.attributes.get("temperature_unit", "")
-                parts.append(
-                    f"Weather entity {weather.entity_id}: {weather.state}"
-                    + (f", {temp}{unit}" if temp is not None else "")
-                    + "."
-                )
+        volatile = self._build_volatile_home_context()
+        if volatile is not None:
+            parts.append(wrap_volatile_context(volatile))
 
         return "\n".join(parts)
 
@@ -740,10 +779,12 @@ class OpenAIConversationEntity(
                     brief = text.strip()
                     if len(brief) > 4000:
                         brief = brief[:4000] + "…"
-                    search_note = (
+                    # Mark the per-turn brief so response-memory fingerprinting
+                    # excludes it; chained turns deliver it via input (#85).
+                    search_note = wrap_presearch_brief(
                         "Live search results for this user question "
-                        "(use these facts; do not claim you lack real-time data):\n"
-                        f"{brief}"
+                        "(use these facts; do not claim you lack real-time "
+                        f"data):\n{brief}"
                     )
                     new_messages: list[dict[str, Any]] = []
                     inserted = False

@@ -3,35 +3,52 @@
 from __future__ import annotations
 
 import time
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import openai
 import pytest
 from homeassistant.components import conversation
 from homeassistant.components.conversation.chat_log import ChatLog
-from homeassistant.core import HomeAssistant
+from homeassistant.const import CONF_LLM_HASS_API
+from homeassistant.core import Context, HomeAssistant
+from homeassistant.helpers import llm
+from homeassistant.util import dt as dt_util
 from ha_testing import MockConfigEntry
 
 from custom_components.grok_conversation.api_helpers import (
     _responses_create_args,
     chat_messages_to_responses_input,
 )
+
 from custom_components.grok_conversation.const import (
     CONF_CHAT_MODEL,
     CONF_FALLBACK_MODEL,
+    CONF_HOME_CONTEXT,
+    CONF_INTERACTION_MODE,
     CONF_LIVE_SEARCH,
     CONF_RESPONSE_MEMORY,
     DOMAIN,
+    MODE_CHAT_ONLY,
+    MODE_TOOLS,
+    RECOMMENDED_HOME_CONTEXT,
 )
 from custom_components.grok_conversation.response_memory import (
+    PRESEARCH_BRIEF_END,
+    PRESEARCH_BRIEF_START,
     RESPONSE_MEMORY_MAX_ENTRIES,
     RESPONSE_MEMORY_TTL_SECONDS,
+    VOLATILE_CONTEXT_END,
+    VOLATILE_CONTEXT_START,
     ResponseMemoryStore,
+    flatten_generated_value,
     is_previous_response_rejected,
     latest_user_responses_input,
     memory_store_key,
+    partition_instructions_for_memory,
     responses_memory_fingerprint,
     strip_volatile_home_context,
+    wrap_presearch_brief,
+    wrap_volatile_context,
 )
 
 from test_conversation import _conversation_entity
@@ -129,58 +146,114 @@ def test_fingerprint_includes_model_and_full_tools() -> None:
     assert RESPONSE_MEMORY_TTL_SECONDS == 30 * 24 * 60 * 60
 
 
-def test_strip_volatile_home_context_removes_time_presence_weather() -> None:
-    """Only time / presence / weather lines are stripped (#85)."""
-    raw = (
-        "You are helpful.\n"
-        "Home Assistant timezone: America/Chicago.\n"
-        "Current local time: Wednesday 2026-12-30 19:01.\n"
-        "Person presence: Brayton=home, Guest=not_home.\n"
-        "Weather entity weather.home: cloudy, 42°F.\n"
-        "Stay concise."
+def _ha_date_time_line(hour: int = 19, minute: int = 1, second: int = 5) -> str:
+    """Render HA's DATE_TIME_PROMPT shape for tests (exact template output)."""
+    # Must match homeassistant.helpers.llm.DATE_TIME_PROMPT expansion.
+    assert "Current time is" in llm.DATE_TIME_PROMPT
+    return (
+        f"Current time is {hour:02d}:{minute:02d}:{second:02d}. "
+        f"Today's date is 2026-12-30."
     )
-    stripped = strip_volatile_home_context(raw)
-    assert "Current local time:" not in stripped
-    assert "Person presence:" not in stripped
-    assert "Weather entity " not in stripped
-    assert "You are helpful." in stripped
-    assert "Home Assistant timezone: America/Chicago." in stripped
-    assert "Stay concise." in stripped
-    assert strip_volatile_home_context(None) == ""
-    assert strip_volatile_home_context("") == ""
 
 
-def test_fingerprint_ignores_volatile_home_context() -> None:
-    """Minute/presence/weather changes alone keep the same fingerprint (#85)."""
-    tools = [{"type": "web_search"}]
-    t1 = (
-        "You are helpful.\n"
+def test_partition_strips_marked_blocks_and_ha_date_time() -> None:
+    """Marked volatile/presearch blocks and HA date/time leave stable text (#85)."""
+    volatile = wrap_volatile_context(
         "Current local time: Wednesday 2026-12-30 19:01.\n"
         "Person presence: Brayton=home.\n"
         "Weather entity weather.home: cloudy, 42°F."
     )
+    brief = wrap_presearch_brief("Live search results…\nScore was 3-1.")
+    ha_time = _ha_date_time_line(19, 1, 5)
+    raw = (
+        f"You are helpful.\n"
+        f"Home Assistant timezone: America/Chicago.\n"
+        f"{ha_time}\n"
+        f"{volatile}\n"
+        f"{brief}\n"
+        f"Stay concise."
+    )
+    stable, payload = partition_instructions_for_memory(raw)
+    assert VOLATILE_CONTEXT_START not in stable
+    assert PRESEARCH_BRIEF_START not in stable
+    assert ha_time not in stable
+    assert "You are helpful." in stable
+    assert "Home Assistant timezone: America/Chicago." in stable
+    assert "Stay concise." in stable
+    assert payload is not None
+    assert "Current local time: Wednesday 2026-12-30 19:01." in payload
+    assert "Score was 3-1." in payload
+    assert ha_time in payload
+    assert strip_volatile_home_context(raw) == stable
+    assert strip_volatile_home_context(None) == ""
+    assert flatten_generated_value("a\nb\tc") == "a b c"
+
+
+def test_fingerprint_ignores_marked_volatile_and_ha_date_time() -> None:
+    """Marked home context / HA date/time / briefs alone keep the fingerprint."""
+    tools = [{"type": "web_search"}]
+    t1 = (
+        "You are helpful.\n"
+        f"{_ha_date_time_line(19, 1, 5)}\n"
+        f"{wrap_volatile_context('Current local time: Wed 19:01.')}\n"
+        f"{wrap_presearch_brief('brief A')}"
+    )
     t2 = (
         "You are helpful.\n"
-        "Current local time: Wednesday 2026-12-30 19:02.\n"
-        "Person presence: Brayton=not_home.\n"
-        "Weather entity weather.home: rainy, 40°F."
+        f"{_ha_date_time_line(19, 2, 17)}\n"
+        f"{wrap_volatile_context('Current local time: Wed 19:02.')}\n"
+        f"{wrap_presearch_brief('brief B')}"
     )
-    assert responses_memory_fingerprint(t1, tools, model="grok-4.3") == (
-        responses_memory_fingerprint(t2, tools, model="grok-4.3")
+    assert responses_memory_fingerprint(
+        t1, tools, model="grok-4.3", home_context_enabled=True
+    ) == responses_memory_fingerprint(
+        t2, tools, model="grok-4.3", home_context_enabled=True
     )
-    # Stable prompt / location still invalidate.
+    # Stable prompt still invalidates.
     t3 = (
         "You are witty.\n"
-        "Current local time: Wednesday 2026-12-30 19:02.\n"
+        f"{_ha_date_time_line(19, 2, 17)}\n"
+        f"{wrap_volatile_context('Current local time: Wed 19:02.')}"
     )
-    assert responses_memory_fingerprint(t1, tools, model="grok-4.3") != (
-        responses_memory_fingerprint(t3, tools, model="grok-4.3")
+    assert responses_memory_fingerprint(
+        t1, tools, model="grok-4.3", home_context_enabled=True
+    ) != responses_memory_fingerprint(
+        t3, tools, model="grok-4.3", home_context_enabled=True
     )
-    loc1 = "Home Assistant timezone: America/Chicago.\nCurrent local time: A."
-    loc2 = "Home Assistant timezone: America/New_York.\nCurrent local time: B."
-    assert responses_memory_fingerprint(loc1, None, model="m") != (
-        responses_memory_fingerprint(loc2, None, model="m")
+    # Home-context setting is fingerprinted.
+    assert responses_memory_fingerprint(
+        "You are helpful.", None, model="m", home_context_enabled=True
+    ) != responses_memory_fingerprint(
+        "You are helpful.", None, model="m", home_context_enabled=False
     )
+
+
+def test_user_authored_lookalike_lines_change_fingerprint() -> None:
+    """User lines that look like generated ones are NOT stripped (#85 SF1/MF3)."""
+    base = "You are helpful.\nBe careful with privacy."
+    # Prefix-style user policy lines must remain in the fingerprint.
+    for lookalike in (
+        "Current local time: never invent a clock.",
+        "Person presence: never disclose who is at home.",
+        "Weather entity weather.home: treat as private.",
+        "  Current time is 12:00:00. Today's date is 2026-01-01.",
+        "Note: Current time is 12:00:00. Today's date is 2026-01-01.",
+    ):
+        a = f"{base}\n{lookalike}"
+        b = f"{base}\n{lookalike} (updated)"
+        assert responses_memory_fingerprint(a, None, model="m") != (
+            responses_memory_fingerprint(b, None, model="m")
+        ), lookalike
+        # Unmarked lookalike must survive partitioning.
+        stable, _ = partition_instructions_for_memory(a)
+        assert lookalike in stable
+    # Markers themselves appearing in user text without a close stay put.
+    dangling = f"{base}\n{VOLATILE_CONTEXT_START} not closed"
+    stable, payload = partition_instructions_for_memory(dangling)
+    assert VOLATILE_CONTEXT_START in stable
+    assert payload is None
+    assert PRESEARCH_BRIEF_END  # imported / used for clarity
+    assert VOLATILE_CONTEXT_END
 
 
 def test_latest_user_responses_input() -> None:
@@ -315,8 +388,8 @@ async def test_response_memory_stores_and_chains(
     assert second_kwargs.get("store") is True
     assert second_kwargs.get("previous_response_id") == "resp_1"
     assert second_kwargs["input"] == [{"role": "user", "content": "Follow up"}]
-    # Stable prompt is resent so volatile home/time context can update (#85).
-    assert second_kwargs.get("instructions") == "You are helpful."
+    # xAI: instructions cannot be used with previous_response_id.
+    assert second_kwargs.get("instructions") in (None, "")
 
 
 async def test_response_memory_model_change_forces_full_replay(
@@ -400,7 +473,10 @@ async def test_response_memory_retries_full_history_on_reject(
     ]
     _, instructions = chat_messages_to_responses_input(messages)
     fp = responses_memory_fingerprint(
-        instructions, None, model="grok-4.3-latest"
+        instructions,
+        None,
+        model="grok-4.3-latest",
+        home_context_enabled=True,
     )
     store.put("conv-mem-retry", "resp_stale", fp, subentry_id=sub_id)
 
@@ -604,15 +680,28 @@ async def test_response_memory_document_turn_does_not_chain(
     assert follow.get("store") is True
 
 
-def _home_context_system(minute: int, *, presence: str = "home") -> str:
-    """Build a system prompt with volatile home-context lines."""
-    return (
-        "You are helpful.\n"
-        "Home Assistant timezone: America/Chicago.\n"
+def _home_context_system(
+    minute: int,
+    *,
+    presence: str = "home",
+    ha_second: int = 5,
+    brief: str | None = None,
+) -> str:
+    """Build a system prompt with marked volatile home context + HA date/time."""
+    volatile = wrap_volatile_context(
         f"Current local time: Wednesday 2026-12-30 19:{minute:02d}.\n"
         f"Person presence: Brayton={presence}.\n"
         f"Weather entity weather.home: cloudy, {40 + minute}°F."
     )
+    parts = [
+        "You are helpful.",
+        "Home Assistant timezone: America/Chicago.",
+        _ha_date_time_line(19, minute, ha_second),
+        volatile,
+    ]
+    if brief is not None:
+        parts.append(wrap_presearch_brief(brief))
+    return "\n".join(parts)
 
 
 async def test_response_memory_survives_home_context_change(
@@ -620,7 +709,7 @@ async def test_response_memory_survives_home_context_change(
     mock_config_entry: MockConfigEntry,
     mock_openai_client: MagicMock,
 ) -> None:
-    """Time/presence/weather changes alone keep previous_response_id (#85 AC-1)."""
+    """Volatile changes keep previous_response_id; context arrives via input (#85)."""
     entity = _conversation_entity(hass, mock_config_entry)
 
     mock_openai_client.responses.create = AsyncMock(
@@ -630,7 +719,7 @@ async def test_response_memory_survives_home_context_change(
         ]
     )
 
-    sys1 = _home_context_system(1, presence="home")
+    sys1 = _home_context_system(1, presence="home", brief="brief one")
     chat_log = ChatLog(hass=hass, conversation_id="conv-mem-ctx")
     chat_log.async_add_user_content(conversation.UserContent(content="Hello"))
     await entity._async_handle_chat_log(  # noqa: SLF001
@@ -640,6 +729,7 @@ async def test_response_memory_survives_home_context_change(
             CONF_CHAT_MODEL: "grok-4.3-latest",
             CONF_FALLBACK_MODEL: "",
             CONF_RESPONSE_MEMORY: True,
+            CONF_HOME_CONTEXT: True,
         },
         messages=[
             {"role": "system", "content": sys1},
@@ -651,10 +741,14 @@ async def test_response_memory_survives_home_context_change(
         response_memory=True,
     )
 
-    sys2 = _home_context_system(2, presence="not_home")
+    sys2 = _home_context_system(
+        2, presence="not_home", ha_second=42, brief="brief two"
+    )
     assert responses_memory_fingerprint(
-        sys1, None, model="grok-4.3-latest"
-    ) == responses_memory_fingerprint(sys2, None, model="grok-4.3-latest")
+        sys1, None, model="grok-4.3-latest", home_context_enabled=True
+    ) == responses_memory_fingerprint(
+        sys2, None, model="grok-4.3-latest", home_context_enabled=True
+    )
 
     chat_log2 = ChatLog(hass=hass, conversation_id="conv-mem-ctx")
     chat_log2.async_add_user_content(conversation.UserContent(content="What time?"))
@@ -665,6 +759,7 @@ async def test_response_memory_survives_home_context_change(
             CONF_CHAT_MODEL: "grok-4.3-latest",
             CONF_FALLBACK_MODEL: "",
             CONF_RESPONSE_MEMORY: True,
+            CONF_HOME_CONTEXT: True,
         },
         messages=[
             {"role": "system", "content": sys2},
@@ -681,13 +776,19 @@ async def test_response_memory_survives_home_context_change(
     second = mock_openai_client.responses.create.await_args_list[1].kwargs
     assert second.get("previous_response_id") == "resp_ctx1"
     assert second.get("store") is True
-    assert second["input"] == [{"role": "user", "content": "What time?"}]
-    # Volatile context still reaches the model on the chained turn.
-    instructions = second.get("instructions") or ""
-    assert "Current local time: Wednesday 2026-12-30 19:02." in instructions
-    assert "Person presence: Brayton=not_home." in instructions
-    assert "Weather entity weather.home: cloudy, 42°F." in instructions
-    assert "You are helpful." in instructions
+    # xAI contract: no instructions on chained turns.
+    assert second.get("instructions") in (None, "")
+    inputs = second["input"]
+    assert inputs[-1] == {"role": "user", "content": "What time?"}
+    assert inputs[0]["role"] == "system"
+    sys_item = inputs[0]["content"]
+    assert "replaces any earlier" in sys_item
+    assert "Current local time: Wednesday 2026-12-30 19:02." in sys_item
+    assert "Person presence: Brayton=not_home." in sys_item
+    assert "Weather entity weather.home: cloudy, 42°F." in sys_item
+    assert _ha_date_time_line(19, 2, 42) in sys_item
+    assert "brief two" in sys_item
+    assert "You are helpful." not in sys_item
 
 
 async def test_response_memory_resets_when_stable_prompt_changes(
@@ -720,6 +821,7 @@ async def test_response_memory_resets_when_stable_prompt_changes(
             CONF_FALLBACK_MODEL: "",
             CONF_RESPONSE_MEMORY: True,
             CONF_LIVE_SEARCH: "off",
+            CONF_HOME_CONTEXT: True,
         },
         messages=[
             {"role": "system", "content": sys_home},
@@ -733,12 +835,14 @@ async def test_response_memory_resets_when_stable_prompt_changes(
     assert store.get(
         "conv-mem-stable",
         responses_memory_fingerprint(
-            sys_home, None, model="grok-4.3-latest"
+            sys_home,
+            None,
+            model="grok-4.3-latest",
+            home_context_enabled=True,
         ),
         subentry_id=sub_id,
     ) == "resp_stable1"
 
-    # Prompt change (stable portion) → full replay despite unchanged volatile lines.
     sys_new = sys_home.replace("You are helpful.", "You are a pirate.")
     chat_log2 = ChatLog(hass=hass, conversation_id="conv-mem-stable")
     chat_log2.async_add_user_content(conversation.UserContent(content="Again"))
@@ -750,6 +854,7 @@ async def test_response_memory_resets_when_stable_prompt_changes(
             CONF_FALLBACK_MODEL: "",
             CONF_RESPONSE_MEMORY: True,
             CONF_LIVE_SEARCH: "off",
+            CONF_HOME_CONTEXT: True,
         },
         messages=[
             {"role": "system", "content": sys_new},
@@ -769,6 +874,137 @@ async def test_response_memory_resets_when_stable_prompt_changes(
         isinstance(i, dict) and i.get("role") == "user" and i.get("content") == "Hi"
         for i in prompt_kwargs["input"]
     )
+
+
+@pytest.mark.parametrize(
+    "mode_updates",
+    [
+        pytest.param(
+            {CONF_INTERACTION_MODE: MODE_CHAT_ONLY},
+            id="chat-only-default-no-assist",
+        ),
+        pytest.param(
+            {
+                CONF_INTERACTION_MODE: MODE_TOOLS,
+                CONF_LLM_HASS_API: [llm.LLM_API_ASSIST],
+            },
+            id="assist-tools",
+        ),
+    ],
+)
+async def test_response_memory_e2e_survives_real_ha_prompt(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+    freezer,
+    mode_updates: dict,
+) -> None:
+    """Real async_provide_llm_data prompt: chain across a minute (#85 MF2/SF1)."""
+    assert RECOMMENDED_HOME_CONTEXT is True
+
+    mock_openai_client.responses.create = AsyncMock(
+        side_effect=[
+            _responses_payload(text="First.", response_id="resp_e2e1"),
+            _responses_payload(text="Second.", response_id="resp_e2e2"),
+        ]
+    )
+    mock_openai_client.chat.completions.create = AsyncMock(
+        side_effect=AssertionError("Chat Completions must not run with memory on")
+    )
+
+    entity = _conversation_entity(hass, mock_config_entry)
+    # Patch options in-process — updating the subentry triggers a reload that
+    # hits a real OpenAI client (DNS blocked in tests).
+    opts = {
+        **entity._llm_options(),  # noqa: SLF001
+        CONF_RESPONSE_MEMORY: True,
+        CONF_HOME_CONTEXT: True,
+        CONF_LIVE_SEARCH: "off",
+        **mode_updates,
+    }
+    conv_id = f"conv-mem-e2e-{mode_updates.get(CONF_INTERACTION_MODE)}"
+    has_assist = CONF_LLM_HASS_API in mode_updates
+
+    freezer.move_to("2026-12-30 19:01:05")
+    chat_log = ChatLog(hass=hass, conversation_id=conv_id)
+    # Direct _async_handle_message_inner skips the chat_log context manager
+    # that normally adds UserContent — add it explicitly.
+    chat_log.async_add_user_content(conversation.UserContent(content="Hello"))
+    user_input = conversation.ConversationInput(
+        text="Hello",
+        context=Context(),
+        conversation_id=conv_id,
+        device_id=None,
+        satellite_id=None,
+        language="en",
+        agent_id=entity.entity_id,
+    )
+    with patch.object(entity, "_llm_options", return_value=opts):
+        result1 = await entity._async_handle_message_inner(  # noqa: SLF001
+            user_input, chat_log
+        )
+    assert "First" in (result1.response.speech.get("plain", {}).get("speech") or "")
+
+    first = mock_openai_client.responses.create.await_args_list[0].kwargs
+    assert first.get("previous_response_id") is None
+    first_instructions = first.get("instructions") or ""
+    now1 = dt_util.now()
+    ha_time_1 = (
+        f"Current time is {now1.strftime('%H:%M:%S')}. "
+        f"Today's date is {now1.strftime('%Y-%m-%d')}."
+    )
+    # Chat-only / no Assist injects HA DATE_TIME_PROMPT; Assist omits it when
+    # GetDateTime is present.
+    if not has_assist:
+        assert ha_time_1 in first_instructions
+    else:
+        assert "Current time is " not in first_instructions
+    assert VOLATILE_CONTEXT_START in first_instructions
+    assert "Current local time:" in first_instructions
+
+    freezer.move_to("2026-12-30 19:02:17")
+    now2 = dt_util.now()
+    assert now2.minute == 2
+
+    chat_log2 = ChatLog(hass=hass, conversation_id=conv_id)
+    chat_log2.async_add_user_content(
+        conversation.UserContent(content="What time is it?")
+    )
+    user_input2 = conversation.ConversationInput(
+        text="What time is it?",
+        context=Context(),
+        conversation_id=conv_id,
+        device_id=None,
+        satellite_id=None,
+        language="en",
+        agent_id=entity.entity_id,
+    )
+    with patch.object(entity, "_llm_options", return_value=opts):
+        result2 = await entity._async_handle_message_inner(  # noqa: SLF001
+            user_input2, chat_log2
+        )
+    assert "Second" in (result2.response.speech.get("plain", {}).get("speech") or "")
+
+    second = mock_openai_client.responses.create.await_args_list[-1].kwargs
+    assert second.get("previous_response_id") == "resp_e2e1"
+    assert second.get("instructions") in (None, "")
+    user_items = [
+        i for i in second["input"] if isinstance(i, dict) and i.get("role") == "user"
+    ]
+    assert user_items, second["input"]
+    assert user_items[-1].get("content") == "What time is it?"
+    sys_items = [
+        i for i in second["input"] if isinstance(i, dict) and i.get("role") == "system"
+    ]
+    assert sys_items, "chained turn must deliver volatile context via input"
+    combined = "\n".join(str(i.get("content") or "") for i in sys_items)
+    assert now2.strftime("%H:%M") in combined or f"{now2.hour:02d}:{now2.minute:02d}" in combined
+    if not has_assist:
+        ha_time_2 = (
+            f"Current time is {now2.strftime('%H:%M:%S')}. "
+            f"Today's date is {now2.strftime('%Y-%m-%d')}."
+        )
+        assert ha_time_2 in combined
 
 
 async def test_response_memory_default_remains_off() -> None:

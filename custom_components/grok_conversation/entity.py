@@ -62,6 +62,7 @@ from .const import (
     CONF_BUDGET_WARN_USD,
     CONF_CHAT_MODEL,
     CONF_FALLBACK_MODEL,
+    CONF_HOME_CONTEXT,
     CONF_MAX_TOKENS,
     CONF_REASONING_EFFORT,
     CONF_TEMPERATURE,
@@ -76,6 +77,7 @@ from .const import (
     RECOMMENDED_AI_TASK_MAX_TOKENS,
     RECOMMENDED_CHAT_MODEL,
     RECOMMENDED_FALLBACK_MODEL,
+    RECOMMENDED_HOME_CONTEXT,
     RECOMMENDED_MAX_TOKENS,
     RECOMMENDED_TEMPERATURE,
     RECOMMENDED_TOP_P,
@@ -88,7 +90,9 @@ from .response_memory import (
     ResponseMemoryStore,
     is_previous_response_rejected,
     latest_user_responses_input,
+    partition_instructions_for_memory,
     responses_memory_fingerprint,
+    volatile_context_input_item,
 )
 from .usage import UsageTracker
 
@@ -1709,10 +1713,16 @@ class GrokBaseLLMEntity(Entity):
         memory_store = self._response_memory_store() if use_memory else None
         memory_subentry = self._response_memory_subentry_id()
         # Include resolved model so auto-routing / explicit model changes
-        # invalidate the chain and force a full replay.
+        # invalidate the chain and force a full replay. Home-context toggle
+        # is fingerprinted separately from the volatile block contents (#85).
         memory_fp = (
             responses_memory_fingerprint(
-                full_instructions, tools, model=model
+                full_instructions,
+                tools,
+                model=model,
+                home_context_enabled=bool(
+                    options.get(CONF_HOME_CONTEXT, RECOMMENDED_HOME_CONTEXT)
+                ),
             )
             if use_memory
             else ""
@@ -1741,12 +1751,20 @@ class GrokBaseLLMEntity(Entity):
                 )
                 if stored_id:
                     previous_response_id = stored_id
+                    # xAI rejects instructions together with previous_response_id
+                    # (docs.grok.com / Responses). Deliver fresh volatile
+                    # home/time/date and pre-search brief as a system input
+                    # item for this turn only (#85).
+                    _, volatile_payload = partition_instructions_for_memory(
+                        full_instructions
+                    )
                     input_items = latest_user_responses_input(full_input_items)
-                    # Keep instructions so volatile home/time context still
-                    # reaches the model on chained turns (#85). Mid-turn tool
-                    # rounds below still clear instructions once the chain is
-                    # established within this turn.
-                    instructions = full_instructions
+                    if volatile_payload:
+                        input_items = [
+                            volatile_context_input_item(volatile_payload),
+                            *input_items,
+                        ]
+                    instructions = None
                     replay_base = list(input_items)
                     chained_from_memory = True
 
@@ -1766,10 +1784,8 @@ class GrokBaseLLMEntity(Entity):
                 client,
                 model=model,
                 input_items=input_items,
-                # Cross-turn memory may still pass instructions (volatile
-                # home/time context). Mid-turn tool rounds set instructions
-                # to None before calling.
-                instructions=instructions,
+                # Never send instructions with previous_response_id (xAI).
+                instructions=instructions if previous_response_id is None else None,
                 max_tokens=options.get(CONF_MAX_TOKENS, default_max_tokens),
                 temperature=options.get(
                     CONF_TEMPERATURE, RECOMMENDED_TEMPERATURE

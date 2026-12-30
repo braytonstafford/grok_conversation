@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -149,34 +150,151 @@ class ResponseMemoryStore:
         self._by_key.clear()
 
 
-# Lines injected by home context (conversation._build_factual_context). These
-# change every minute / when presence or weather updates and must not break
-# previous_response_id chaining (#85).
-_VOLATILE_HOME_CONTEXT_PREFIXES = (
-    "Current local time:",
-    "Person presence:",
-    "Weather entity ",
+# Integration-controlled markers for generated volatile blocks (#85).
+# Never strip user text by free-text prefix — only exact marked segments
+# and HA's known DATE_TIME_PROMPT rendered line.
+VOLATILE_CONTEXT_START = "<<<grok_volatile_context>>>"
+VOLATILE_CONTEXT_END = "<<<end_grok_volatile_context>>>"
+PRESEARCH_BRIEF_START = "<<<grok_presearch_brief>>>"
+PRESEARCH_BRIEF_END = "<<<end_grok_presearch_brief>>>"
+
+# homeassistant.helpers.llm.DATE_TIME_PROMPT expands to this exact shape
+# (second-resolution time + ISO date). Matched as a full line only.
+_HA_DATE_TIME_LINE_RE = re.compile(
+    r"^Current time is \d{2}:\d{2}:\d{2}\. Today's date is \d{4}-\d{2}-\d{2}\.?$"
+)
+
+_VOLATILE_CHAIN_PREAMBLE = (
+    "Updated volatile context for this turn only "
+    "(replaces any earlier home/time/date or pre-search brief context):"
 )
 
 
-def strip_volatile_home_context(instructions: str | None) -> str:
-    """Remove time / presence / weather lines from instructions.
+def flatten_generated_value(value: Any) -> str:
+    """Collapse whitespace so generated context values stay single-line.
 
-    Used so the response-memory fingerprint ignores volatile home context while
-    the live request can still send the current values to the model.
+    Multiline person/weather attribute values would otherwise leave trailing
+    lines outside the marked block and reset the memory fingerprint (#85).
+    User Jinja prompts that render ``now()`` or live sensor states are still
+    part of the fingerprint and can reset the chain — see README.
     """
-    if not instructions:
-        return ""
+    return " ".join(str(value).split())
+
+
+def wrap_volatile_context(body: str) -> str:
+    """Wrap integration-generated home/time context in controlled markers."""
+    return f"{VOLATILE_CONTEXT_START}\n{body.strip()}\n{VOLATILE_CONTEXT_END}"
+
+
+def wrap_presearch_brief(body: str) -> str:
+    """Wrap a per-turn live-search brief so it is excluded from the fingerprint."""
+    return f"{PRESEARCH_BRIEF_START}\n{body.strip()}\n{PRESEARCH_BRIEF_END}"
+
+
+def _extract_marked_blocks(
+    text: str, start: str, end: str
+) -> tuple[str, list[str]]:
+    """Remove exact ``start``…``end`` blocks; return (remainder, bodies).
+
+    Unclosed markers are left untouched so user text containing only the
+    start token is not silently truncated.
+    """
+    bodies: list[str] = []
+    parts: list[str] = []
+    cursor = 0
+    while True:
+        begin = text.find(start, cursor)
+        if begin < 0:
+            parts.append(text[cursor:])
+            break
+        close = text.find(end, begin + len(start))
+        if close < 0:
+            parts.append(text[cursor:])
+            break
+        parts.append(text[cursor:begin])
+        bodies.append(text[begin + len(start) : close].strip("\n"))
+        cursor = close + len(end)
+    return "".join(parts), bodies
+
+
+def _strip_ha_date_time_lines(text: str) -> tuple[str, list[str]]:
+    """Remove HA ``DATE_TIME_PROMPT`` rendered lines by exact template match."""
     kept: list[str] = []
-    for line in instructions.splitlines():
-        stripped = line.strip()
-        if any(stripped.startswith(prefix) for prefix in _VOLATILE_HOME_CONTEXT_PREFIXES):
+    found: list[str] = []
+    for line in text.splitlines(keepends=True):
+        core = line.rstrip("\r\n")
+        # Require the whole line (aside from trailing newline) to be the
+        # rendered template — indented / prefixed user lines are preserved.
+        if _HA_DATE_TIME_LINE_RE.match(core):
+            found.append(core)
             continue
         kept.append(line)
-    text = "\n".join(kept)
-    while "\n\n\n" in text:
-        text = text.replace("\n\n\n", "\n\n")
-    return text.strip()
+    return "".join(kept), found
+
+
+def partition_instructions_for_memory(
+    instructions: str | None,
+) -> tuple[str, str | None]:
+    """Split instructions into stable fingerprint text + chained-turn payload.
+
+    Returns ``(stable_instructions, volatile_input_content)``. Marked home
+    context, marked pre-search briefs, and HA's generated date/time line are
+    removed from the stable text. ``volatile_input_content`` is the system
+    input-item body for a ``previous_response_id`` follow-up (xAI rejects
+    ``instructions`` together with ``previous_response_id``).
+    """
+    if not instructions:
+        return "", None
+
+    text = instructions
+    volatile_parts: list[str] = []
+
+    text, home_bodies = _extract_marked_blocks(
+        text, VOLATILE_CONTEXT_START, VOLATILE_CONTEXT_END
+    )
+    volatile_parts.extend(home_bodies)
+
+    text, brief_bodies = _extract_marked_blocks(
+        text, PRESEARCH_BRIEF_START, PRESEARCH_BRIEF_END
+    )
+    volatile_parts.extend(brief_bodies)
+
+    text, ha_times = _strip_ha_date_time_lines(text)
+    volatile_parts.extend(ha_times)
+
+    # Preserve original text outside generated segments — do not normalize
+    # whitespace across the whole prompt (that would hide user edits).
+    stable = text
+
+    # Only emit a chained payload when we actually removed generated content
+    # (including an empty marked block). A dangling start marker alone is
+    # left in stable text and must not invent an empty update.
+    if not home_bodies and not brief_bodies and not ha_times:
+        return stable, None
+
+    body = "\n".join(part.strip() for part in volatile_parts if part is not None)
+    if not body.strip():
+        # Explicit empty update so prior presence/weather/time is replaced.
+        body = (
+            "(no person presence, weather, or date/time context this turn)"
+        )
+    payload = f"{_VOLATILE_CHAIN_PREAMBLE}\n{body}"
+    return stable, payload
+
+
+def strip_volatile_home_context(instructions: str | None) -> str:
+    """Return stable instructions with generated volatile segments removed.
+
+    Prefer :func:`partition_instructions_for_memory` when the volatile payload
+    is also needed for a chained turn.
+    """
+    stable, _ = partition_instructions_for_memory(instructions)
+    return stable
+
+
+def volatile_context_input_item(payload: str) -> dict[str, str]:
+    """Build a Responses ``input`` system message for chained volatile context."""
+    return {"role": "system", "content": payload}
 
 
 def responses_memory_fingerprint(
@@ -184,11 +302,14 @@ def responses_memory_fingerprint(
     tools: list[dict[str, Any]] | None,
     *,
     model: str | None = None,
+    home_context_enabled: bool | None = None,
 ) -> str:
-    """Hash model + stable instructions + full tool specs for invalidation.
+    """Hash model + stable instructions + tools (+ home_context setting).
 
-    Volatile home-context lines (local time, person presence, weather) are
-    excluded so minute-to-minute or presence changes do not clear the chain.
+    Generated volatile segments (marked home context, marked pre-search
+    briefs, HA date/time line) are excluded so minute-to-minute or presence
+    changes do not clear the chain. Toggling home context itself is part of
+    the fingerprint when ``home_context_enabled`` is provided.
     """
     tool_sig: list[Any] = []
     for tool in tools or []:
@@ -203,11 +324,14 @@ def responses_memory_fingerprint(
             json.dumps(t, sort_keys=True, default=str),
         )
     )
-    payload = {
+    stable, _ = partition_instructions_for_memory(instructions)
+    payload: dict[str, Any] = {
         "model": (model or "").strip(),
-        "instructions": strip_volatile_home_context(instructions),
+        "instructions": stable,
         "tools": tool_sig,
     }
+    if home_context_enabled is not None:
+        payload["home_context"] = bool(home_context_enabled)
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
