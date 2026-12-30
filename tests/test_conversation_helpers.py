@@ -15,7 +15,7 @@ from custom_components.grok_conversation.const import (
 )
 from custom_components.grok_conversation.entity import (
     _HA_BUILTIN_READ_ONLY_TOOL_TYPES,
-    _INTENT_READ_ONLY_NAMES,
+    _annotations_are_locally_trusted,
     _httpx_error_kind,
     _is_proven_ha_builtin_read_only,
     _map_stream_transport_error,
@@ -181,18 +181,49 @@ def _ha_date_time_tool():
     return cls()
 
 
+def _ha_calendar_get_events_tool():
+    """Instantiate HA's real CalendarGetEventsTool for this core version."""
+    import importlib
+
+    from homeassistant.helpers import llm as ha_llm
+
+    cls = getattr(ha_llm, "CalendarGetEventsTool", None)
+    if cls is None:
+        mod = importlib.import_module("homeassistant.components.calendar.llm")
+        cls = mod.CalendarGetEventsTool
+    return cls(["Home"])
+
+
+def _ha_todo_get_items_tool():
+    """Instantiate HA's real TodoGetItemsTool for this core version."""
+    import importlib
+
+    from homeassistant.helpers import llm as ha_llm
+
+    cls = getattr(ha_llm, "TodoGetItemsTool", None)
+    if cls is None:
+        mod = importlib.import_module("homeassistant.components.todo.llm")
+        cls = mod.TodoGetItemsTool
+    return cls(["Tasks"])
+
+
 def test_tool_is_read_only_detects_assist_and_template_tools() -> None:
     """Real HA built-ins and template custom tools are read-only (#82/#96)."""
     from types import SimpleNamespace
 
     assert _HA_BUILTIN_READ_ONLY_TOOL_TYPES
-    assert "HassGetState" in _INTENT_READ_ONLY_NAMES
     live = _ha_live_context_tool()
     date = _ha_date_time_tool()
+    calendar = _ha_calendar_get_events_tool()
+    todo = _ha_todo_get_items_tool()
     assert _is_proven_ha_builtin_read_only(live)
     assert _is_proven_ha_builtin_read_only(date)
+    assert _is_proven_ha_builtin_read_only(calendar)
+    assert _is_proven_ha_builtin_read_only(todo)
     assert _tool_is_read_only(live)
     assert _tool_is_read_only(date)
+    assert _tool_is_read_only(calendar)
+    assert _tool_is_read_only(todo)
     # A bare name collision is NOT enough without the HA class object.
     assert not _tool_is_read_only(SimpleNamespace(name="GetLiveContext"))
     assert not _tool_is_read_only(SimpleNamespace(name="GetDateTime"))
@@ -202,6 +233,33 @@ def test_tool_is_read_only_detects_assist_and_template_tools() -> None:
     )
     assert not _tool_is_read_only(
         SimpleNamespace(name="porch_on", is_template_action=False)
+    )
+
+
+def test_tool_is_read_only_calendar_and_todo_when_namespaced() -> None:
+    """Calendar/todo built-ins stay read-only under NamespacedTool (#96 R2)."""
+
+    class NamespacedTool:  # noqa: N801 - mirror HA class name for unwrap
+        def __init__(self, namespace: str, tool: object) -> None:
+            self.namespace = namespace
+            self.name = f"{namespace}__{getattr(tool, 'name', 'tool')}"
+            self.tool = tool
+
+    calendar = _ha_calendar_get_events_tool()
+    todo = _ha_todo_get_items_tool()
+    assert _tool_is_read_only(NamespacedTool("assist", calendar))
+    assert _tool_is_read_only(NamespacedTool("assist", todo))
+    assert _annotations_are_locally_trusted(calendar)
+    assert _annotations_are_locally_trusted(todo)
+
+
+def test_intent_tool_not_name_allowlisted_as_read_only() -> None:
+    """IntentTool is omitted from the isinstance allowlist (#96 R2 SF)."""
+    from homeassistant.helpers import llm as ha_llm
+
+    assert getattr(ha_llm, "IntentTool", None) is not None
+    assert not any(
+        cls.__name__ == "IntentTool" for cls in _HA_BUILTIN_READ_ONLY_TOOL_TYPES
     )
 
 
