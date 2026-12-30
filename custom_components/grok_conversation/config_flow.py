@@ -114,6 +114,7 @@ from .const import (
 from .api_helpers import (
     async_list_chat_models,
     is_chat_model_id,
+    is_xai_auth_error,
     normalize_search_date,
 )
 from .custom_tools import validate_custom_tools_option
@@ -276,10 +277,16 @@ class OpenAIConfigFlow(ConfigFlow, domain=DOMAIN):
             info = await validate_input(self.hass, user_input)
         except openai.APIConnectionError:
             errors["base"] = "cannot_connect"
-        except openai.AuthenticationError:
-            errors["base"] = "invalid_auth"
-        except Exception:  # noqa: BLE001
-            errors["base"] = "unknown"
+        except Exception as err:  # noqa: BLE001
+            if is_xai_auth_error(err):
+                errors["base"] = "invalid_auth"
+            else:
+                _LOGGER.exception(
+                    "Unexpected exception during validation: %s status=%s",
+                    type(err).__name__,
+                    getattr(err, "status_code", None),
+                )
+                errors["base"] = "unknown"
         else:
             await self.async_set_unique_id(
                 api_key_unique_id(user_input[CONF_API_KEY])
@@ -340,16 +347,31 @@ class OpenAIConfigFlow(ConfigFlow, domain=DOMAIN):
                 await validate_input(self.hass, user_input)
             except openai.APIConnectionError:
                 errors["base"] = "cannot_connect"
-            except openai.AuthenticationError:
-                errors["base"] = "invalid_auth"
-            except Exception:  # noqa: BLE001
-                _LOGGER.exception("Unexpected exception during reauth")
-                errors["base"] = "unknown"
+            except Exception as err:  # noqa: BLE001
+                if is_xai_auth_error(err):
+                    errors["base"] = "invalid_auth"
+                else:
+                    _LOGGER.exception(
+                        "Unexpected exception during reauth: %s status=%s",
+                        type(err).__name__,
+                        getattr(err, "status_code", None),
+                    )
+                    errors["base"] = "unknown"
             else:
+                reauth_entry = self._get_reauth_entry()
+                new_unique_id = api_key_unique_id(user_input[CONF_API_KEY])
+                for entry in self._async_current_entries():
+                    if entry.entry_id == reauth_entry.entry_id:
+                        continue
+                    if (
+                        entry.unique_id == new_unique_id
+                        or entry.data.get(CONF_API_KEY) == user_input[CONF_API_KEY]
+                    ):
+                        return self.async_abort(reason="already_configured")
                 return self.async_update_reload_and_abort(
-                    self._get_reauth_entry(),
+                    reauth_entry,
                     data_updates=user_input,
-                    unique_id=api_key_unique_id(user_input[CONF_API_KEY]),
+                    unique_id=new_unique_id,
                 )
 
         return self.async_show_form(
