@@ -1,4 +1,6 @@
 # Minimum supported HA (hacs.json: 2026.7.0) — PHACC 0.13.344.
+# Keep this leg on pytest-homeassistant-custom-component; do not install the
+# official pytest-homeassistant package alongside it (overlapping fixtures).
 # openai 2.21.0 matches HA 2026.7.0 package_constraints / openai_conversation
 # and satisfies manifest openai>=2.21.0,<4. Exercises the pre-ToolResult
 # code path (ToolResult arrived in HA 2026.10).
