@@ -1621,6 +1621,175 @@ def test_assist_exposure_signature_bad_shape_is_unreliable() -> None:
     assert ok2 is False
 
 
+def test_stable_exposed_entities_rejects_partially_malformed_map() -> None:
+    """Mixed valid/invalid exposure entries must raise (never silently drop)."""
+    from custom_components.grok_conversation.response_memory import (
+        stable_exposed_entities_signature,
+    )
+
+    mixed_flat = {
+        "light.kitchen": {
+            "names": "Kitchen",
+            "domain": "light",
+            "areas": "Kitchen",
+        },
+        "light.hall": "not-a-dict",
+    }
+    with pytest.raises(TypeError, match="exposure entry for 'light.hall'"):
+        stable_exposed_entities_signature(mixed_flat)
+
+    mixed_bucketed = {
+        "entities": {
+            "light.kitchen": {
+                "names": "Kitchen",
+                "domain": "light",
+                "areas": "Kitchen",
+            },
+            "light.hall": None,
+        },
+        "script": {},
+        "calendar": {},
+    }
+    with pytest.raises(TypeError, match="exposure entry for 'light.hall'"):
+        stable_exposed_entities_signature(mixed_bucketed)
+
+    # Well-formed maps are unchanged (NG-1).
+    good = {
+        "light.kitchen": {
+            "names": "Kitchen",
+            "domain": "light",
+            "areas": "Kitchen",
+        },
+    }
+    assert stable_exposed_entities_signature(good) == [
+        {"entity_id": "light.kitchen", "names": "Kitchen", "areas": "Kitchen"}
+    ]
+
+
+def test_assist_exposure_signature_partially_malformed_is_unreliable() -> None:
+    """A map mixing valid and invalid entries reports ok=False (#100)."""
+    from custom_components.grok_conversation import entity as entity_mod
+
+    entity_mod._EXPOSURE_FP_UNAVAILABLE_LOGGED = False
+
+    def _mixed_shape(_hass, _assistant, include_state=False):
+        return {
+            "light.kitchen": {
+                "names": "Kitchen",
+                "domain": "light",
+                "areas": "Kitchen",
+            },
+            "light.hall": "not-a-dict",
+        }
+
+    with patch.object(
+        entity_mod, "_resolve_get_exposed_entities", return_value=_mixed_shape
+    ):
+        sig, ok = entity_mod._assist_exposed_entities_signature(
+            MagicMock(), "conversation"
+        )
+    assert sig == []
+    assert ok is False
+
+
+async def test_response_memory_skips_chain_when_exposure_partially_malformed(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Partially malformed exposure uses the same fail-safe as a missing helper."""
+    from custom_components.grok_conversation import entity as entity_mod
+
+    mock_openai_client.responses.create = AsyncMock(
+        side_effect=[
+            _responses_payload(text="First.", response_id="resp_mixed1"),
+            _responses_payload(text="Second.", response_id="resp_mixed2"),
+        ]
+    )
+    mock_openai_client.chat.completions.create = AsyncMock(
+        side_effect=AssertionError("Chat Completions must not run with memory on")
+    )
+
+    entity = _conversation_entity(hass, mock_config_entry)
+    opts = _memory_options(
+        {
+            CONF_INTERACTION_MODE: MODE_TOOLS,
+            CONF_LLM_HASS_API: [llm.LLM_API_ASSIST],
+            CONF_HOME_CONTEXT: False,
+        }
+    )
+    store: ResponseMemoryStore = hass.data[DOMAIN][mock_config_entry.entry_id][
+        "response_memory"
+    ]
+    sub_id = entity._response_memory_subentry_id()  # noqa: SLF001
+    store.put("conv-mem-mixed", "resp_prior", _entity_fp(), subentry_id=sub_id)
+
+    def _mixed_shape(_hass, _assistant, include_state=False):
+        return {
+            "light.kitchen": {
+                "names": "Kitchen",
+                "domain": "light",
+                "areas": "Kitchen",
+            },
+            "light.hall": "not-a-dict",
+        }
+
+    entity_mod._EXPOSURE_FP_UNAVAILABLE_LOGGED = False
+    with patch.object(
+        entity_mod, "_resolve_get_exposed_entities", return_value=_mixed_shape
+    ):
+        chat_log = ChatLog(hass=hass, conversation_id="conv-mem-mixed")
+        chat_log.async_add_user_content(conversation.UserContent(content="Hello"))
+        chat_log.llm_api = SimpleNamespace(
+            api_prompt="Static Context: Kitchen",
+            tools=[SimpleNamespace(name="GetLiveContext")],
+            llm_context=SimpleNamespace(assistant="conversation"),
+            custom_serializer=None,
+        )
+        await entity._async_handle_chat_log(  # noqa: SLF001
+            chat_log,
+            model="grok-4.3-latest",
+            options=opts,
+            messages=[
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": "Hello"},
+            ],
+            agent_id=entity.entity_id,
+            service="conversation",
+            fallback_model="",
+            response_memory=True,
+            memory_api_prompt="Static Context: Kitchen",
+            memory_rendered_user_prompt="You are helpful.",
+        )
+
+        chat_log2 = ChatLog(hass=hass, conversation_id="conv-mem-mixed")
+        chat_log2.async_add_user_content(conversation.UserContent(content="Again"))
+        chat_log2.llm_api = chat_log.llm_api
+        await entity._async_handle_chat_log(  # noqa: SLF001
+            chat_log2,
+            model="grok-4.3-latest",
+            options=opts,
+            messages=[
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": "First."},
+                {"role": "user", "content": "Again"},
+            ],
+            agent_id=entity.entity_id,
+            service="conversation",
+            fallback_model="",
+            response_memory=True,
+            memory_api_prompt="Static Context: Kitchen",
+            memory_rendered_user_prompt="You are helpful.",
+        )
+
+    first = mock_openai_client.responses.create.await_args_list[0].kwargs
+    second = mock_openai_client.responses.create.await_args_list[1].kwargs
+    assert first.get("previous_response_id") is None
+    assert second.get("previous_response_id") is None
+    assert store.get("conv-mem-mixed", _entity_fp(), subentry_id=sub_id) is None
+
+
 async def test_response_memory_skips_chain_when_exposure_unreliable(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,

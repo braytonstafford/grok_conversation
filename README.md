@@ -331,6 +331,8 @@ Do not install both plugins in one environment — they supply overlapping fixtu
 
 ## Version
 
+**Unreleased** — Response memory treats a partially malformed Assist exposure map as unresolved (#100): if any entry has an unexpected shape, fingerprinting fails closed like a missing helper (one debug log, store cleared, full-history turn, no chain) instead of silently dropping the bad entries. Behavior tests cover mixed valid/invalid flat and bucketed maps.
+
 **Unreleased** — Custom tools exclude follow-up (#93): excluding a scene in `target.exclude` removes that scene from the call (other scene targets still run) instead of denying the whole call; an unregistered YAML group listed in `target.exclude` before it has loaded (no `entity_sources` entry and no member attribute) fails closed so its members cannot be acted on through another target. Behavior tests exercise HA service entry points for both cases.
 
 **Unreleased** — Keep provider error bodies and model output out of document-upload and AI Task evaluation errors (#106): Files API upload failures raise metadata-only `HomeAssistantError` messages (type / status / request id) with the xAI body at DEBUG and `__cause__` suppressed; evaluation choice/parse failures keep the question id but omit model choice text and parsing exception values (detail at DEBUG). Caplog regressions exercise AI Task `generate_data` upload and evaluate entry points with sentinel payloads.
