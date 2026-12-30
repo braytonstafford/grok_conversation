@@ -19,6 +19,7 @@ from ha_testing import MockConfigEntry
 
 from custom_components.grok_conversation.const import (
     CONF_CHAT_MODEL,
+    CONF_CUSTOM_TOOLS,
     CONF_FALLBACK_MODEL,
     CONF_INTERACTION_MODE,
     DOMAIN,
@@ -579,6 +580,40 @@ async def test_control_feature_chat_only_not_advertised(
         **{
             CONF_INTERACTION_MODE: MODE_CHAT_ONLY,
             CONF_LLM_HASS_API: [llm.LLM_API_ASSIST],
+        },
+    )
+    assert _supported_features(hass, mock_config_entry) == NO_CONTROL
+
+
+async def test_control_feature_chat_only_ignores_custom_tools(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """AC-4: chat-only stays non-CONTROL even when service custom tools are set."""
+    await _reload_with_options(
+        hass,
+        mock_config_entry,
+        mock_openai_client,
+        **{
+            CONF_INTERACTION_MODE: MODE_CHAT_ONLY,
+            CONF_CUSTOM_TOOLS: """
+- name: set_porch_brightness
+  description: Set porch light brightness
+  parameters:
+    type: object
+    properties:
+      brightness:
+        type: integer
+    required: [brightness]
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      entity_id: light.porch
+    data:
+      brightness: "{{ brightness }}"
+""",
         },
     )
     assert _supported_features(hass, mock_config_entry) == NO_CONTROL

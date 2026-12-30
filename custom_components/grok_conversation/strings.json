@@ -79,7 +79,7 @@
             "search_excluded_x_handles": "Optional. Comma/newline-separated X handles without @ (max 20) to skip. Ignored when allowed handles are set.",
             "search_from_date": "Optional X search start date (YYYY-MM-DD, UTC). Leave empty for no lower bound.",
             "search_to_date": "Optional X search end date (YYYY-MM-DD, exclusive UTC). Leave empty for no upper bound.",
-            "interaction_mode": "tools = direct HA tool calling; pipeline = try HA Assist first; chat_only = no device control.",
+            "interaction_mode": "tools = direct HA tool calling; pipeline = try HA Assist first; chat_only = no device control (Assist and service/script custom tools disabled; template custom tools still allowed).",
             "location_context": "e.g. Calgary, Alberta, Canada — always sent to live search for 'near me' / local queries.",
             "fast_model": "Used when auto-routing detects a short/simple command. Default grok-4.3 (no separate fast model after the May 15 2026 retirement).",
             "fallback_model": "Tried automatically if the primary model errors. Default grok-4.3.",
