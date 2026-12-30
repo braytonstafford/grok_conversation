@@ -1077,14 +1077,365 @@ async def test_ac3_target_exclude_and_combined_selectors(
 
 
 def test_ac4_chat_only_filters_device_controlling_tools() -> None:
-    """AC-4: chat-only keeps template tools and drops service/script tools."""
+    """AC-4: chat-only keeps only template tools (fail closed)."""
     mixed = SERVICE_YAML + "\n" + TEMPLATE_YAML
     tools = build_custom_tools(mixed)
     assert {t.name for t in tools} == {"set_porch_brightness", "format_greeting"}
 
     filtered = filter_custom_tools_for_mode(tools, MODE_CHAT_ONLY)
     assert [t.name for t in filtered] == ["format_greeting"]
-    assert all(not t.controls_devices for t in filtered)
+    assert all(t.is_template_action for t in filtered)
 
     unchanged = filter_custom_tools_for_mode(tools, MODE_TOOLS)
     assert [t.name for t in unchanged] == [t.name for t in tools]
+
+
+async def test_mf1_nested_items_constraints_enforced(hass: HomeAssistant) -> None:
+    """MF1: nested array items min/max are enforced (no service call)."""
+    hass.states.async_set("light.porch", "off")
+    async_expose_entity(hass, "conversation", "light.porch", True)
+    yaml_text = """
+- name: set_levels
+  description: Set brightness levels
+  parameters:
+    type: object
+    properties:
+      levels:
+        type: array
+        items:
+          type: integer
+          minimum: 1
+          maximum: 255
+    required: [levels]
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      entity_id: light.porch
+    data:
+      brightness: "{{ levels[0] }}"
+"""
+    tool = build_custom_tools(yaml_text)[0]
+    api = _mock_llm_api(hass, tool)
+    called = False
+
+    async def _capture(_call):
+        nonlocal called
+        called = True
+
+    hass.services.async_register("light", "turn_on", _capture)
+    try:
+        await tool.async_call(
+            hass,
+            llm.ToolInput(tool_name="set_levels", tool_args={"levels": [999]}),
+            api.llm_context,
+        )
+        raise AssertionError("expected nested maximum error")
+    except HomeAssistantError as err:
+        assert "<= 255" in str(err)
+        assert "levels[0]" in str(err)
+    assert called is False
+
+
+async def test_mf2_typeless_constraints_reject_wrong_type(
+    hass: HomeAssistant,
+) -> None:
+    """MF2: constraints without type still reject mismatched values."""
+    hass.states.async_set("light.porch", "off")
+    async_expose_entity(hass, "conversation", "light.porch", True)
+    yaml_text = """
+- name: set_brightness
+  description: brightness without type
+  parameters:
+    type: object
+    properties:
+      brightness:
+        minimum: 1
+        maximum: 255
+    required: [brightness]
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      entity_id: light.porch
+    data:
+      brightness: "{{ brightness }}"
+"""
+    tool = build_custom_tools(yaml_text)[0]
+    api = _mock_llm_api(hass, tool)
+    called = False
+
+    async def _capture(_call):
+        nonlocal called
+        called = True
+
+    hass.services.async_register("light", "turn_on", _capture)
+    try:
+        await tool.async_call(
+            hass,
+            llm.ToolInput(
+                tool_name="set_brightness", tool_args={"brightness": "999"}
+            ),
+            api.llm_context,
+        )
+        raise AssertionError("expected type error for string brightness")
+    except HomeAssistantError as err:
+        assert "number" in str(err).lower()
+    assert called is False
+
+
+async def test_mf3_exclude_normalizes_whitespace_and_case(
+    hass: HomeAssistant,
+) -> None:
+    """MF3: padded/uppercase ids still match exclusions after normalize."""
+    for eid in ("light.a", "light.b"):
+        hass.states.async_set(eid, "off")
+        async_expose_entity(hass, "conversation", eid, True)
+
+    yaml_text = """
+- name: lights_except_b
+  description: exclude b with padded model arg
+  parameters:
+    type: object
+    properties:
+      entities:
+        type: array
+        items:
+          type: string
+    required: [entities]
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      entity_id: "{{ entities }}"
+      exclude:
+        entity_id: LIGHT.B
+"""
+    tool = build_custom_tools(yaml_text)[0]
+    api = _mock_llm_api(hass, tool)
+    calls: list[Any] = []
+
+    async def _capture(call):
+        calls.append(call)
+
+    hass.services.async_register("light", "turn_on", _capture)
+    await tool.async_call(
+        hass,
+        llm.ToolInput(
+            tool_name="lights_except_b",
+            tool_args={"entities": ["light.a", " light.b"]},
+        ),
+        api.llm_context,
+    )
+    assert len(calls) == 1
+    assert _entity_ids_from_call(calls[0]) == {"light.a"}
+
+
+def test_mf4_unknown_or_null_exclude_rejected_at_config() -> None:
+    """MF4: unknown exclude keys and null/empty exclude fail validation."""
+    assert (
+        validate_custom_tools_option(
+            """
+- name: bad_exclude_key
+  description: typo key
+  parameters: {type: object, properties: {}}
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      entity_id: light.a
+      exclude:
+        entity_ids: light.b
+"""
+        )
+        == "custom_tools_invalid"
+    )
+    assert (
+        validate_custom_tools_option(
+            """
+- name: null_exclude
+  description: null exclude
+  parameters: {type: object, properties: {}}
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      entity_id: light.a
+      exclude:
+"""
+        )
+        == "custom_tools_invalid"
+    )
+    assert (
+        validate_custom_tools_option(
+            """
+- name: empty_exclude
+  description: empty exclude
+  parameters: {type: object, properties: {}}
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      entity_id: light.a
+      exclude: {}
+"""
+        )
+        == "custom_tools_invalid"
+    )
+
+
+async def test_mf5_excluded_group_and_scene_denied(hass: HomeAssistant) -> None:
+    """MF5: excluded groups expand; scenes controlling excluded members deny."""
+    for eid in ("light.a", "light.b", "light.c"):
+        hass.states.async_set(eid, "off")
+        async_expose_entity(hass, "conversation", eid, True)
+    hass.states.async_set(
+        "group.kitchen", "on", {"entity_id": ["light.a", "light.b"]}
+    )
+    hass.states.async_set(
+        "scene.movie",
+        "scening",
+        {"entity_id": ["light.a", "light.b"]},
+    )
+    async_expose_entity(hass, "conversation", "scene.movie", True)
+
+    # Excluding a group removes its members from a broader include.
+    yaml_group = """
+- name: all_but_group
+  description: exclude group members
+  parameters:
+    type: object
+    properties: {}
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      entity_id:
+        - light.a
+        - light.b
+        - light.c
+      exclude:
+        entity_id: group.kitchen
+"""
+    tool = build_custom_tools(yaml_group)[0]
+    api = _mock_llm_api(hass, tool)
+    calls: list[Any] = []
+
+    async def _capture(call):
+        calls.append(call)
+
+    hass.services.async_register("light", "turn_on", _capture)
+    await tool.async_call(
+        hass,
+        llm.ToolInput(tool_name="all_but_group", tool_args={}),
+        api.llm_context,
+    )
+    assert len(calls) == 1
+    assert _entity_ids_from_call(calls[0]) == {"light.c"}
+
+    # Scene that still controls an excluded member is denied.
+    yaml_scene = """
+- name: start_movie
+  description: scene with exclude
+  parameters:
+    type: object
+    properties: {}
+  action:
+    type: service
+    service: scene.turn_on
+    target:
+      entity_id: scene.movie
+      exclude:
+        entity_id: light.b
+"""
+    tool = build_custom_tools(yaml_scene)[0]
+    api = _mock_llm_api(hass, tool)
+    scene_called = False
+
+    async def _scene_capture(_call):
+        nonlocal scene_called
+        scene_called = True
+
+    hass.services.async_register("scene", "turn_on", _scene_capture)
+    try:
+        await tool.async_call(
+            hass,
+            llm.ToolInput(tool_name="start_movie", tool_args={}),
+            api.llm_context,
+        )
+        raise AssertionError("expected scene+exclude denial")
+    except HomeAssistantError as err:
+        assert "excluded" in str(err).lower()
+    assert scene_called is False
+
+
+def test_data_exclude_preserved_for_scripts() -> None:
+    """``data.exclude`` is not treated as a target selector (script back-compat)."""
+    yaml_text = """
+- name: run_with_exclude_field
+  description: script field named exclude
+  parameters:
+    type: object
+    properties: {}
+  action:
+    type: service
+    service: script.goodnight
+    data:
+      exclude: kids_room
+"""
+    assert validate_custom_tools_option(yaml_text) is None
+    tool = build_custom_tools(yaml_text)[0]
+    assert tool._action["data"]["exclude"] == "kids_room"  # noqa: SLF001
+
+
+async def test_chat_only_dropped_tool_call_by_name_errors(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Calling a chat-only-dropped service tool by name returns a tool error."""
+    mixed = SERVICE_YAML + "\n" + TEMPLATE_YAML
+    tools = filter_custom_tools_for_mode(build_custom_tools(mixed), MODE_CHAT_ONLY)
+    assert [t.name for t in tools] == ["format_greeting"]
+
+    entity = _conversation_entity(hass, mock_config_entry)
+    mock_openai_client.chat.completions.create = _streaming_create_mock(
+        [
+            _completion_response(
+                tool_calls=[
+                    _tool_call("set_porch_brightness", '{"brightness": 10}')
+                ]
+            ),
+            _completion_response("That tool is not available."),
+        ]
+    )
+
+    chat_log = ChatLog(hass=hass, conversation_id="conv-chat-only-drop")
+    attach_custom_tools_to_chat_log(chat_log, tools, hass=hass)
+    assert [t.name for t in chat_log.llm_api.tools] == ["format_greeting"]
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="Dim the porch")
+    )
+
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log,
+        model="grok-4.3-latest",
+        options={
+            CONF_CHAT_MODEL: "grok-4.3-latest",
+            CONF_FALLBACK_MODEL: "",
+            CONF_CUSTOM_TOOLS: mixed,
+        },
+        messages=[
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Dim the porch"},
+        ],
+        agent_id=entity.entity_id,
+        service="conversation",
+        fallback_model="",
+    )
+
+    second_kwargs = mock_openai_client.chat.completions.create.await_args_list[1].kwargs
+    tool_msgs = [m for m in second_kwargs["messages"] if m.get("role") == "tool"]
+    assert tool_msgs
+    assert "not found" in tool_msgs[0]["content"].lower()
+    assert "set_porch_brightness" in tool_msgs[0]["content"]
