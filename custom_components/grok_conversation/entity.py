@@ -116,9 +116,13 @@ from .usage import UsageTracker
 # Max number of back and forth with the LLM to generate a response
 MAX_TOOL_ITERATIONS = 10
 
-# IntentTool covers many write intents; only these query intents are
-# treated as read-only once the object is proven to be HA's IntentTool.
+# IntentTool covers many write intents. These names are only a pre-filter;
+# trust still requires HA's own GetStateIntentHandler (#103) — never name alone.
 _INTENT_READ_ONLY_NAMES = frozenset({"HassGetState", "GetState"})
+
+# Exact module + class for HA's built-in state query intent handler.
+_HA_GET_STATE_HANDLER_MODULE = "homeassistant.components.intent"
+_HA_GET_STATE_HANDLER_NAME = "GetStateIntentHandler"
 
 # Exact modules whose tool annotations / template flags we trust. Remote MCP
 # ``readOnlyHint`` (mapped to annotations.read_only on newer HA) is excluded.
@@ -142,9 +146,10 @@ _SYNTHETIC_INTERRUPTED_TOOL_ERROR_TEXT = (
 def _load_ha_builtin_read_only_tool_types() -> tuple[type, ...]:
     """Import HA's real built-in read-only tool classes from exact modules.
 
-    HA 2026.7 keeps GetLiveContextTool / GetDateTimeTool / IntentTool on
-    ``homeassistant.helpers.llm``. Newer cores move context/date tools into
-    component modules while IntentTool stays on helpers.
+    HA 2026.7 keeps GetLiveContextTool / GetDateTimeTool / IntentTool /
+    CalendarGetEventsTool / TodoGetItemsTool on ``homeassistant.helpers.llm``.
+    Newer cores move context/date/calendar/todo tools into component modules
+    while IntentTool stays on helpers.
     """
     found: list[type] = []
     seen: set[type] = set()
@@ -159,7 +164,13 @@ def _load_ha_builtin_read_only_tool_types() -> tuple[type, ...]:
         seen.add(cls)
         found.append(cls)
 
-    for name in ("GetLiveContextTool", "GetDateTimeTool", "IntentTool"):
+    for name in (
+        "GetLiveContextTool",
+        "GetDateTimeTool",
+        "IntentTool",
+        "CalendarGetEventsTool",
+        "TodoGetItemsTool",
+    ):
         _add(getattr(llm, name, None), "homeassistant.helpers.llm")
 
     try:
@@ -184,10 +195,47 @@ def _load_ha_builtin_read_only_tool_types() -> tuple[type, ...]:
             "homeassistant.components.llm.llm",
         )
 
+    try:
+        calendar_llm = importlib.import_module(
+            "homeassistant.components.calendar.llm"
+        )
+    except ImportError:
+        calendar_llm = None
+    if calendar_llm is not None:
+        _add(
+            getattr(calendar_llm, "CalendarGetEventsTool", None),
+            "homeassistant.components.calendar.llm",
+        )
+
+    try:
+        todo_llm = importlib.import_module("homeassistant.components.todo.llm")
+    except ImportError:
+        todo_llm = None
+    if todo_llm is not None:
+        _add(
+            getattr(todo_llm, "TodoGetItemsTool", None),
+            "homeassistant.components.todo.llm",
+        )
+
     return tuple(found)
 
 
+def _load_ha_get_state_handler_types() -> tuple[type, ...]:
+    """Import HA's GetStateIntentHandler from its exact module."""
+    try:
+        intent_comp = importlib.import_module("homeassistant.components.intent")
+    except ImportError:
+        return ()
+    cls = getattr(intent_comp, _HA_GET_STATE_HANDLER_NAME, None)
+    if not isinstance(cls, type):
+        return ()
+    if getattr(cls, "__module__", None) != _HA_GET_STATE_HANDLER_MODULE:
+        return ()
+    return (cls,)
+
+
 _HA_BUILTIN_READ_ONLY_TOOL_TYPES = _load_ha_builtin_read_only_tool_types()
+_HA_GET_STATE_HANDLER_TYPES = _load_ha_get_state_handler_types()
 
 # Back-compat alias used by older unit tests / imports.
 _READ_ONLY_TOOL_NAMES = _INTENT_READ_ONLY_NAMES | frozenset(
@@ -230,20 +278,89 @@ def _annotations_are_locally_trusted(unwrapped: Any) -> bool:
     return _tool_origin_module(unwrapped) in _TRUSTED_LOCAL_TOOL_MODULES
 
 
-def _is_proven_ha_builtin_read_only(unwrapped: Any) -> bool:
+def _handler_is_ha_get_state(handler: Any) -> bool:
+    """True when ``handler`` is HA's own GetStateIntentHandler (class/module)."""
+    if handler is None:
+        return False
+    for cls in _HA_GET_STATE_HANDLER_TYPES:
+        if isinstance(handler, cls):
+            return True
+    htype = type(handler)
+    return (
+        getattr(htype, "__module__", None) == _HA_GET_STATE_HANDLER_MODULE
+        and htype.__name__ == _HA_GET_STATE_HANDLER_NAME
+    )
+
+
+def _resolve_intent_handler_for_tool(
+    unwrapped: Any, hass: Any | None
+) -> Any | None:
+    """Return the intent handler backing an IntentTool, if it can be proven.
+
+    HA's IntentTool does not retain the handler instance. Prefer an explicit
+    ``intent_handler`` attribute when present (tests / future HA); otherwise
+    look up the registered handler for the tool's intent type via ``hass``.
+    """
+    for attr in ("intent_handler", "_intent_handler"):
+        handler = getattr(unwrapped, attr, None)
+        if handler is not None:
+            return handler
+    if hass is None:
+        return None
+    intent_type = getattr(unwrapped, "intent_type", None) or getattr(
+        unwrapped, "name", None
+    )
+    if not isinstance(intent_type, str) or not intent_type:
+        return None
+    try:
+        from homeassistant.helpers import intent as ha_intent
+
+        handlers = ha_intent.async_get(hass)
+    except Exception:  # noqa: BLE001 — fail closed when intent registry unavailable
+        return None
+    for handler in handlers:
+        if getattr(handler, "intent_type", None) == intent_type:
+            return handler
+    return None
+
+
+def _intent_tool_is_ha_get_state_read_only(
+    unwrapped: Any, hass: Any | None
+) -> bool:
+    """True only when IntentTool is proven to dispatch HA's GetState handler.
+
+    Never trusts tool name or NamespacedTool namespace alone (#103). A local
+    custom intent registered as ``HassGetState`` / ``GetState`` stays
+    state-changing.
+    """
+    name = getattr(unwrapped, "name", None) or ""
+    intent_type = getattr(unwrapped, "intent_type", None) or name
+    if (
+        name not in _INTENT_READ_ONLY_NAMES
+        and intent_type not in _INTENT_READ_ONLY_NAMES
+    ):
+        return False
+    handler = _resolve_intent_handler_for_tool(unwrapped, hass)
+    return _handler_is_ha_get_state(handler)
+
+
+def _is_proven_ha_builtin_read_only(
+    unwrapped: Any, hass: Any | None = None
+) -> bool:
     """True only for isinstance against HA's own built-in read-only tools.
 
     Never trusts tool names or NamespacedTool namespaces — an MCP write named
     ``GetLiveContext`` (bare or wrapped, including colliding Assist / LLM
-    namespaces) must stay state-changing (#96 MF1/MF2).
+    namespaces) must stay state-changing (#96 MF1/MF2). IntentTool named
+    ``HassGetState``/``GetState`` additionally requires HA's own
+    GetStateIntentHandler (#103).
     """
     for cls in _HA_BUILTIN_READ_ONLY_TOOL_TYPES:
         if not isinstance(unwrapped, cls):
             continue
         # IntentTool also backs write intents (HassTurnOn, …).
         if cls.__name__ == "IntentTool":
-            name = getattr(unwrapped, "name", None) or ""
-            return name in _INTENT_READ_ONLY_NAMES
+            return _intent_tool_is_ha_get_state_read_only(unwrapped, hass)
         return True
     return False
 
@@ -401,16 +518,18 @@ def _responses_memory_fingerprint_from_options(
     )
 
 
-def _tool_is_read_only(tool: Any) -> bool:
+def _tool_is_read_only(tool: Any, hass: Any | None = None) -> bool:
     """Return True when a tool is proven not to change device state.
 
-    Proven read-only sources (#96):
+    Proven read-only sources (#96/#103):
     * ``annotations.read_only=False`` always wins (explicit write).
     * ``annotations.read_only=True`` only when the unwrapped tool is defined
       by HA core or this integration — never remote MCP ``readOnlyHint``.
     * Custom YAML template tools (``is_template_action``).
     * ``isinstance`` against HA's own GetLiveContextTool / GetDateTimeTool /
-      read-only IntentTool classes imported from their exact modules.
+      CalendarGetEventsTool / TodoGetItemsTool / IntentTool classes imported
+      from their exact modules. IntentTool additionally requires HA's own
+      GetStateIntentHandler (never name/namespace alone).
 
     Anything else — including bare or namespaced MCP tools whose name is
     ``GetLiveContext``, or MCP servers titled Assist/HomeAssistant/LLM — is
@@ -431,18 +550,20 @@ def _tool_is_read_only(tool: Any) -> bool:
         # Untrusted read_only=True (e.g. MCP readOnlyHint): ignore and continue.
     if getattr(unwrapped, "is_template_action", False):
         return True
-    return _is_proven_ha_builtin_read_only(unwrapped)
+    return _is_proven_ha_builtin_read_only(unwrapped, hass=hass)
 
 
 def _tool_name_is_state_changing(
-    tool_name: str, tools_by_name: dict[str, Any]
+    tool_name: str,
+    tools_by_name: dict[str, Any],
+    hass: Any | None = None,
 ) -> bool:
     """True when ``tool_name`` is not known to be read-only."""
     if not tool_name:
         return True
     tool = tools_by_name.get(tool_name)
     if tool is not None:
-        return not _tool_is_read_only(tool)
+        return not _tool_is_read_only(tool, hass=hass)
     # Unknown names cannot be proven as HA built-ins — treat as writes.
     return True
 
@@ -475,11 +596,12 @@ def _chat_log_ran_state_changing_tool(
     and parallel batches where a later sibling fails after a write.
     """
     tools_by_name = _chat_log_tools_by_name(chat_log)
+    hass = getattr(chat_log, "hass", None)
 
     for content in chat_log.content[checkpoint:]:
         if isinstance(content, conversation.ToolResultContent):
             tool_name = getattr(content, "tool_name", None) or ""
-            if _tool_name_is_state_changing(tool_name, tools_by_name):
+            if _tool_name_is_state_changing(tool_name, tools_by_name, hass=hass):
                 return True
             continue
         if not isinstance(content, conversation.AssistantContent):
@@ -492,7 +614,9 @@ def _chat_log_ran_state_changing_tool(
                 or getattr(tool_call, "name", None)
                 or ""
             )
-            if _tool_name_is_state_changing(str(tool_name), tools_by_name):
+            if _tool_name_is_state_changing(
+                str(tool_name), tools_by_name, hass=hass
+            ):
                 return True
     return False
 

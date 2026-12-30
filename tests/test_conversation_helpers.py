@@ -181,6 +181,40 @@ def _ha_date_time_tool():
     return cls()
 
 
+def _ha_calendar_get_events_tool():
+    """Instantiate HA's real CalendarGetEventsTool for the running core."""
+    import importlib
+
+    from homeassistant.helpers import llm as ha_llm
+
+    cls = getattr(ha_llm, "CalendarGetEventsTool", None)
+    module_name = "homeassistant.helpers.llm"
+    if cls is None:
+        module_name = "homeassistant.components.calendar.llm"
+        mod = importlib.import_module(module_name)
+        cls = mod.CalendarGetEventsTool
+    assert cls is not None
+    assert cls.__module__ == module_name
+    return cls(["Kitchen"])
+
+
+def _ha_todo_get_items_tool():
+    """Instantiate HA's real TodoGetItemsTool for the running core version."""
+    import importlib
+
+    from homeassistant.helpers import llm as ha_llm
+
+    cls = getattr(ha_llm, "TodoGetItemsTool", None)
+    module_name = "homeassistant.helpers.llm"
+    if cls is None:
+        module_name = "homeassistant.components.todo.llm"
+        mod = importlib.import_module(module_name)
+        cls = mod.TodoGetItemsTool
+    assert cls is not None
+    assert cls.__module__ == module_name
+    return cls(["Groceries"])
+
+
 def test_tool_is_read_only_detects_assist_and_template_tools() -> None:
     """Real HA built-ins and template custom tools are read-only (#82/#96)."""
     from types import SimpleNamespace
@@ -298,6 +332,115 @@ def test_tool_is_read_only_ignores_mcp_readonly_hint_annotation() -> None:
     tool = ModelContextProtocolTool()
     assert not _tool_is_read_only(tool)
     assert _tool_name_is_state_changing(tool.name, {tool.name: tool})
+
+
+def test_tool_is_read_only_calendar_and_todo_via_isinstance() -> None:
+    """HA calendar/todo read tools are read-only via exact-class isinstance (#103)."""
+    from types import SimpleNamespace
+
+    from homeassistant.helpers.llm import NamespacedTool
+
+    calendar = _ha_calendar_get_events_tool()
+    todo = _ha_todo_get_items_tool()
+    assert any(
+        cls.__name__ == "CalendarGetEventsTool"
+        for cls in _HA_BUILTIN_READ_ONLY_TOOL_TYPES
+    )
+    assert any(
+        cls.__name__ == "TodoGetItemsTool" for cls in _HA_BUILTIN_READ_ONLY_TOOL_TYPES
+    )
+    assert _is_proven_ha_builtin_read_only(calendar)
+    assert _is_proven_ha_builtin_read_only(todo)
+    assert _tool_is_read_only(calendar)
+    assert _tool_is_read_only(todo)
+    # Namespaced wrappers still unwrap to the proven HA class.
+    assert _tool_is_read_only(NamespacedTool("assist", calendar))
+    assert _tool_is_read_only(NamespacedTool("assist", todo))
+    # Name-only collisions (including MCP-looking names) stay writes.
+    assert not _tool_is_read_only(SimpleNamespace(name=calendar.name))
+    assert not _tool_is_read_only(SimpleNamespace(name=todo.name))
+    assert not _tool_is_read_only(SimpleNamespace(name="calendar__get_events"))
+    assert not _tool_is_read_only(SimpleNamespace(name="todo__get_items"))
+
+
+def test_tool_is_read_only_intent_get_state_requires_ha_handler(
+    hass,
+) -> None:
+    """IntentTool GetState is RO only with HA's GetStateIntentHandler (#103)."""
+    from homeassistant.components.intent import GetStateIntentHandler
+    from homeassistant.helpers import intent as ha_intent
+    from homeassistant.helpers import llm as ha_llm
+
+    IntentTool = ha_llm.IntentTool
+    assert IntentTool is not None
+
+    def _clear_default_write_annotation(tool: object) -> None:
+        # HA 2026.10+ IntentTool defaults to annotations.read_only=False, which
+        # correctly wins before the isinstance path. Clear it so this test can
+        # exercise the HA 2026.7 handler-class proof that #103 tightens.
+        if getattr(tool, "annotations", None) is not None:
+            tool.annotations = None  # type: ignore[attr-defined]
+
+    # Real HA handler — prove via retained attribute (HA does not store it).
+    ha_handler = GetStateIntentHandler()
+    ha_tool = IntentTool("HassGetState", ha_handler)
+    ha_tool.intent_handler = ha_handler
+    _clear_default_write_annotation(ha_tool)
+    assert _is_proven_ha_builtin_read_only(ha_tool)
+    assert _tool_is_read_only(ha_tool)
+
+    # Same name without a proven handler fails closed (no name trust).
+    bare = IntentTool("HassGetState", ha_handler)
+    _clear_default_write_annotation(bare)
+    assert not _is_proven_ha_builtin_read_only(bare)
+    assert not _tool_is_read_only(bare)
+
+    # Lookup via hass intent registry also proves the real handler.
+    ha_intent.async_register(hass, GetStateIntentHandler())
+    registered = IntentTool("HassGetState", GetStateIntentHandler())
+    _clear_default_write_annotation(registered)
+    assert _is_proven_ha_builtin_read_only(registered, hass=hass)
+    assert _tool_is_read_only(registered, hass=hass)
+
+    # Local custom intent with the same name is state-changing.
+    class _CustomGetStateHandler(ha_intent.IntentHandler):
+        intent_type = "GetState"
+        description = "Custom write-looking GetState"
+
+        async def async_handle(self, intent_obj):  # noqa: ANN001
+            return intent_obj.create_response()
+
+    custom_handler = _CustomGetStateHandler()
+    assert custom_handler.__class__.__module__ != "homeassistant.components.intent"
+    ha_intent.async_register(hass, custom_handler)
+    custom_tool = IntentTool("GetState", custom_handler)
+    # Even with retained handler / hass lookup, custom module is not trusted.
+    custom_tool.intent_handler = custom_handler
+    _clear_default_write_annotation(custom_tool)
+    assert not _is_proven_ha_builtin_read_only(custom_tool, hass=hass)
+    assert not _tool_is_read_only(custom_tool, hass=hass)
+    # Name alone never grants read-only.
+    named_only = IntentTool("GetState", custom_handler)
+    _clear_default_write_annotation(named_only)
+    assert not _tool_is_read_only(named_only)
+    named_hass = IntentTool("HassGetState", custom_handler)
+    _clear_default_write_annotation(named_hass)
+    assert not _tool_is_read_only(named_hass, hass=None)
+
+    # Overwriting HassGetState in the registry with a custom handler blocks RO.
+    class _CustomHassGetStateHandler(ha_intent.IntentHandler):
+        intent_type = "HassGetState"
+        description = "Custom HassGetState that can write"
+
+        async def async_handle(self, intent_obj):  # noqa: ANN001
+            return intent_obj.create_response()
+
+    overwritten = _CustomHassGetStateHandler()
+    ha_intent.async_register(hass, overwritten)
+    conflict = IntentTool("HassGetState", overwritten)
+    _clear_default_write_annotation(conflict)
+    assert not _is_proven_ha_builtin_read_only(conflict, hass=hass)
+    assert not _tool_is_read_only(conflict, hass=hass)
 
 
 def test_append_synthetic_tool_result_uses_fixed_message() -> None:

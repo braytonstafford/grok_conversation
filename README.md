@@ -331,6 +331,8 @@ Do not install both plugins in one environment — they supply overlapping fixtu
 
 ## Version
 
+**Unreleased** — Fallback read-only allowlist follow-up (#103): HA's built-in calendar and to-do read tools (`CalendarGetEventsTool`, `TodoGetItemsTool`) are recognized via `isinstance` against their exact HA classes (helpers on 2026.7, component modules on 2026.10+), so a mid-turn primary failure during those reads can still fall back. On HA 2026.7, an `IntentTool` named `HassGetState`/`GetState` is trusted only when its handler is HA's own `GetStateIntentHandler` (class/module) — never by name or namespace; a local custom intent with that name stays state-changing. Remote MCP `readOnlyHint` remains untrusted.
+
 **Unreleased** — Response memory treats a partially malformed Assist exposure map as unresolved (#100): if any entry has an unexpected shape, fingerprinting fails closed like a missing helper (one debug log, store cleared, full-history turn, no chain) instead of silently dropping the bad entries. Behavior tests cover mixed valid/invalid flat and bucketed maps.
 
 **Unreleased** — Custom tools exclude follow-up (#93): excluding a scene in `target.exclude` removes that scene from the call (other scene targets still run) instead of denying the whole call; an unregistered YAML group listed in `target.exclude` before it has loaded (no `entity_sources` entry and no member attribute) fails closed so its members cannot be acted on through another target. Behavior tests exercise HA service entry points for both cases.
