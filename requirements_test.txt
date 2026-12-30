@@ -1,30 +1,30 @@
-# Latest CI leg: pin to the HA version pulled by the newest PHACC release.
-# Newest stable HA is 2026.12.x and EVALUATE shipped in 2026.11.0b0, but
-# pytest-homeassistant-custom-component last published 0.13.375 (2026-10-25)
-# for homeassistant==2026.10.4 — there is no installable PHACC for 2026.11+.
-# Forcing HA 2026.12.x under 0.13.375 fails at import (httpx → httpx2 alias).
-# Evaluate tests therefore stub the core types on the existing legs; bump
-# PHACC + add a ha-2026.11+ matrix leg when a newer PHACC ships.
-openai==3.10.0
+# Latest CI leg: Home Assistant 2026.12.4 via the official pytest-homeassistant
+# package (not pytest-homeassistant-custom-component). Do not install both
+# plugins in the same environment — they supply overlapping fixtures.
+# Pins below match HA 2026.12.4 package_constraints / component requirements
+# (openai 3.26.0, conversation intents, scrape, etc.).
+# EVALUATE / Evaluation* types shipped in HA 2026.11+; this leg exercises them.
+# The ha-2026.7 job stays on PHACC (requirements_test_min.txt).
+openai==3.26.0
 voluptuous-openapi
-pytest-homeassistant-custom-component==0.13.375
-# Match HA 2026.10.4 package_constraints (PHACC 0.13.375).
-# home-assistant-bluetooth only requires habluetooth>=4.0; without this pin
-# pip resolves habluetooth 10+ which dropped habluetooth.util.recover_adapter
-# (PHACC mock_bluetooth_adapters still patches that symbol).
-habluetooth==7.1.2
+pytest-homeassistant==2026.12.4
+# CI uses --timeout=60; official pytest-homeassistant does not pull this in.
+pytest-timeout==2.4.0
+# Match HA 2026.12.4 package_constraints (also required by pytest-homeassistant).
+habluetooth==7.2.1
 # Component transitive requirements so CI can import platforms without
 # waiting on on-demand installs.
 # tts → ffmpeg (pulled in via voice_const / ATTR_VOICE at import time)
 ha-ffmpeg==3.2.2
 # conversation
 gazetteer-matcher==1.1.0
-hassil==3.12.1
-home-assistant-intents==2026.10.6
+hassil==3.13.1
+home-assistant-intents==2026.12.1
 # camera / media helpers used by attachment + AI Task paths
 PyTurboJPEG==1.8.3
 mutagen==1.48.1
 xmltodict==1.0.4
 jsonpath-python==1.1.6
-beautifulsoup4==4.13.3
-lxml==6.1.2
+# scrape (after_dependencies)
+beautifulsoup4==4.15.0
+lxml==6.1.3

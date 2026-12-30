@@ -13,7 +13,7 @@ from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import llm
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from ha_testing import MockConfigEntry
 
 from custom_components.grok_conversation.api_helpers import (
     chat_tool_to_responses_function,

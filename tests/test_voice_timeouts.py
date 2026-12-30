@@ -22,7 +22,7 @@ from homeassistant.components.tts import ATTR_VOICE
 from homeassistant.const import CONF_API_KEY
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from ha_testing import MockConfigEntry
 
 from custom_components.grok_conversation import stt as stt_mod
 from custom_components.grok_conversation import tts as tts_mod
