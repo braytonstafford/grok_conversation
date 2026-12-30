@@ -14,6 +14,8 @@ from custom_components.grok_conversation.const import (
     remap_retired_chat_model,
 )
 from custom_components.grok_conversation.entity import (
+    _READ_ONLY_TOOL_NAMES,
+    _tool_is_read_only,
     model_supports_vision,
     resolve_vision_model,
 )
@@ -145,3 +147,20 @@ def test_remap_retired_fast_and_fallback_models(
     assert "grok-3-mini-fast" in caplog.text
     # Current models pass through
     assert remap_retired_chat_model("grok-4.6", RECOMMENDED_FAST_MODEL) == "grok-4.6"
+
+
+def test_tool_is_read_only_detects_assist_and_template_tools() -> None:
+    """Known Assist names and template custom tools are read-only (#82)."""
+    from types import SimpleNamespace
+
+    assert "GetLiveContext" in _READ_ONLY_TOOL_NAMES
+    assert "GetDateTime" in _READ_ONLY_TOOL_NAMES
+    assert _tool_is_read_only(SimpleNamespace(name="GetLiveContext"))
+    assert _tool_is_read_only(SimpleNamespace(name="GetDateTime"))
+    assert not _tool_is_read_only(SimpleNamespace(name="test_light"))
+    assert _tool_is_read_only(
+        SimpleNamespace(name="format_greeting", is_template_action=True)
+    )
+    assert not _tool_is_read_only(
+        SimpleNamespace(name="porch_on", is_template_action=False)
+    )

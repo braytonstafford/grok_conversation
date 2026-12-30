@@ -13,6 +13,7 @@ from homeassistant.components import conversation
 from homeassistant.components.conversation.chat_log import ChatLog
 from homeassistant.const import CONF_API_KEY
 from homeassistant.core import Context, HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import llm
 from ha_testing import MockConfigEntry
 
@@ -266,6 +267,87 @@ async def test_inline_search_mixed_tools_one_loop(
         isinstance(c, conversation.AssistantContent) and c.content == "Light is on."
         for c in chat_log.content
     )
+
+
+async def test_inline_search_fallback_skips_after_state_changing_tool(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Responses path: do not fall back after a device action already ran (#82)."""
+    tool = _RecordingTool()
+    entity = _conversation_entity(hass, mock_config_entry)
+
+    mock_openai_client.responses.create = AsyncMock(
+        side_effect=[
+            _responses_payload(
+                function_calls=[
+                    {
+                        "call_id": "call_1",
+                        "name": "test_light",
+                        "arguments": '{"action":"turn_on"}',
+                    }
+                ],
+                response_id="resp_a",
+            ),
+            openai.APIError(
+                message="boom after tool",
+                request=MagicMock(),
+                body=None,
+            ),
+            # Would re-request the same tool if fallback were wrongly tried.
+            _responses_payload(
+                function_calls=[
+                    {
+                        "call_id": "call_2",
+                        "name": "test_light",
+                        "arguments": '{"action":"turn_on"}',
+                    }
+                ],
+                response_id="resp_fb",
+            ),
+            _responses_payload(text="Should not run.", response_id="resp_fb2"),
+        ]
+    )
+    mock_openai_client.chat.completions.create = AsyncMock(
+        side_effect=AssertionError("Chat Completions should not run for inline search")
+    )
+
+    chat_log = ChatLog(hass=hass, conversation_id="conv-inline-no-repeat")
+    chat_log.llm_api = _mock_llm_api(hass, tool)
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="Turn on the light")
+    )
+
+    with pytest.raises(HomeAssistantError, match="Error talking to xAI"):
+        await entity._async_handle_chat_log(  # noqa: SLF001
+            chat_log,
+            model="grok-4.3-latest",
+            options={
+                CONF_CHAT_MODEL: "grok-4.3-latest",
+                CONF_FALLBACK_MODEL: "grok-4.6",
+                CONF_LIVE_SEARCH: "full",
+                CONF_LIVE_SEARCH_STRATEGY: LIVE_SEARCH_STRATEGY_INLINE,
+            },
+            messages=[
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": "Turn on the light"},
+            ],
+            agent_id=entity.entity_id,
+            service="conversation",
+            fallback_model="grok-4.6",
+            inline_live_search="full",
+            show_citations=False,
+            search_filters={},
+        )
+
+    assert tool.calls == [{"action": "turn_on"}]
+    assert mock_openai_client.responses.create.await_count == 2
+    models = [
+        c.kwargs["model"]
+        for c in mock_openai_client.responses.create.await_args_list
+    ]
+    assert models == ["grok-4.3-latest", "grok-4.3-latest"]
 
 
 async def test_inline_search_only_no_ha_tools(

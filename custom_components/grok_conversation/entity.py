@@ -94,6 +94,53 @@ from .usage import UsageTracker
 # Max number of back and forth with the LLM to generate a response
 MAX_TOOL_ITERATIONS = 10
 
+# Assist tools that only read state. HA 2026.7 lacks ToolAnnotations, so these
+# names keep read-only detection working on the minimum supported core.
+_READ_ONLY_TOOL_NAMES = frozenset({"GetLiveContext", "GetDateTime"})
+
+
+def _tool_is_read_only(tool: Any) -> bool:
+    """Return True when a tool is known not to change device state."""
+    annotations = getattr(tool, "annotations", None)
+    if annotations is not None and getattr(annotations, "read_only", None) is True:
+        return True
+    if getattr(tool, "is_template_action", False):
+        return True
+    name = getattr(tool, "name", None) or ""
+    return name in _READ_ONLY_TOOL_NAMES
+
+
+def _chat_log_ran_state_changing_tool(
+    chat_log: conversation.ChatLog, checkpoint: int
+) -> bool:
+    """True if a non-read-only tool result was added after ``checkpoint``.
+
+    Used to decide whether a failed primary model may fall through to the
+    fallback: device actions cannot be undone, so repeating them is unsafe.
+    """
+    tools_by_name: dict[str, Any] = {}
+    llm_api = getattr(chat_log, "llm_api", None)
+    if llm_api is not None:
+        for tool in getattr(llm_api, "tools", None) or ():
+            name = getattr(tool, "name", None)
+            if isinstance(name, str) and name:
+                tools_by_name[name] = tool
+
+    for content in chat_log.content[checkpoint:]:
+        if not isinstance(content, conversation.ToolResultContent):
+            continue
+        tool_name = getattr(content, "tool_name", None) or ""
+        tool = tools_by_name.get(tool_name)
+        if tool is None:
+            # Unknown tool — treat as state-changing unless the name is known
+            # read-only (e.g. Assist tools not present on this llm_api mock).
+            if tool_name in _READ_ONLY_TOOL_NAMES:
+                continue
+            return True
+        if not _tool_is_read_only(tool):
+            return True
+    return False
+
 
 @dataclass
 class PreparedAttachments:
@@ -1218,22 +1265,35 @@ class GrokBaseLLMEntity(Entity):
                     break
                 except openai.OpenAIError as err:
                     last_error = err
+                    # Device actions are not undone when we roll back the chat
+                    # log (#82). If a state-changing tool already ran, stop
+                    # rather than letting the fallback repeat it. Read-only
+                    # tools do not block the fallback.
+                    ran_state_changing = _chat_log_ran_state_changing_tool(
+                        chat_log, content_checkpoint
+                    )
+                    del chat_log.content[content_checkpoint:]
+                    if ran_state_changing:
+                        LOGGER.warning(
+                            "Model %s failed after a state-changing tool "
+                            "(%s); not trying fallback to avoid repeating "
+                            "device actions",
+                            try_model,
+                            err,
+                        )
+                        break
                     LOGGER.warning(
                         "Model %s failed (%s); trying fallback if available",
                         try_model,
                         err,
                     )
-                    del chat_log.content[content_checkpoint:]
                     continue
                 except TokenLengthExceededError:
                     raise
                 except HomeAssistantError:
                     raise
-                except Exception as err:  # noqa: BLE001
-                    last_error = err
-                    LOGGER.warning("Unexpected error on %s: %s", try_model, err)
-                    del chat_log.content[content_checkpoint:]
-                    continue
+                # Local programming errors must not fall through to the
+                # fallback model (AC-4 / #82).
 
             if isinstance(last_error, openai.RateLimitError):
                 raise HomeAssistantError(

@@ -14,6 +14,7 @@ from homeassistant.components import conversation
 from homeassistant.components.conversation.chat_log import ChatLog
 from homeassistant.const import CONF_LLM_HASS_API
 from homeassistant.core import Context, HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import llm
 from ha_testing import MockConfigEntry
 
@@ -224,6 +225,37 @@ class _RecordingTool(llm.Tool):
         return data
 
 
+class _ReadOnlyRecordingTool(llm.Tool):
+    """Read-only test tool (GetLiveContext-style) that records calls."""
+
+    name = "GetLiveContext"
+    description = "Read live entity state"
+    parameters = vol.Schema({}, extra=vol.ALLOW_EXTRA)
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        annotations_cls = getattr(llm, "ToolAnnotations", None)
+        if annotations_cls is not None:
+            self.annotations = annotations_cls(
+                read_only=True,
+                destructive=False,
+                idempotent=True,
+                open_world=False,
+            )
+
+    async def async_call(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> Any:
+        self.calls.append(dict(tool_input.tool_args))
+        data = {"ok": True, "entities": []}
+        if ToolResult is not None:
+            return ToolResult(data=data)
+        return data
+
+
 def _mock_llm_api(hass: HomeAssistant, tool: llm.Tool) -> llm.APIInstance:
     api = MagicMock(spec=llm.API)
     api.hass = hass
@@ -353,12 +385,16 @@ async def test_conversation_fallback_model_on_primary_error(
     )
 
 
-async def test_conversation_fallback_does_not_inherit_partial_tools(
+async def test_conversation_fallback_skips_after_state_changing_tool(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
     mock_openai_client: MagicMock,
 ) -> None:
-    """Fallback request must not include the failed model's partial tool turns."""
+    """Primary failure after a device action must not fall through (#82).
+
+    The tool already ran; retrying on the fallback would repeat it. Stop with
+    an error instead, and never re-execute the tool.
+    """
     tool = _RecordingTool()
     entity = _conversation_entity(hass, mock_config_entry)
 
@@ -371,6 +407,10 @@ async def test_conversation_fallback_does_not_inherit_partial_tools(
                 message="boom after tool",
                 request=MagicMock(),
                 body=None,
+            ),
+            # Would re-request the same tool if fallback were wrongly tried.
+            _completion_response(
+                tool_calls=[_tool_call("test_light", '{"action":"turn_on"}')]
             ),
             _completion_response("Recovered without prior tools."),
         ]
@@ -386,6 +426,60 @@ async def test_conversation_fallback_does_not_inherit_partial_tools(
         {"role": "system", "content": "You are helpful."},
         {"role": "user", "content": "Turn on the light"},
     ]
+    with pytest.raises(HomeAssistantError, match="Error talking to xAI"):
+        await entity._async_handle_chat_log(  # noqa: SLF001
+            chat_log,
+            model="grok-4.3-latest",
+            options={
+                CONF_CHAT_MODEL: "grok-4.3-latest",
+                CONF_FALLBACK_MODEL: "grok-4.6",
+            },
+            messages=messages,
+            agent_id=entity.entity_id,
+            service="conversation",
+            fallback_model="grok-4.6",
+        )
+
+    # Tool ran once on the primary attempt and must not run again.
+    assert tool.calls == [{"action": "turn_on"}]
+    # Primary: tool-call completion + failing follow-up. No fallback model.
+    assert mock_openai_client.chat.completions.create.await_count == 2
+    models = [
+        c.kwargs["model"]
+        for c in mock_openai_client.chat.completions.create.await_args_list
+    ]
+    assert models == ["grok-4.3-latest", "grok-4.3-latest"]
+
+
+async def test_conversation_fallback_allows_after_read_only_tool(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Read-only tool results do not block the fallback model (#82 AC-3)."""
+    tool = _ReadOnlyRecordingTool()
+    entity = _conversation_entity(hass, mock_config_entry)
+
+    mock_openai_client.chat.completions.create = _streaming_create_mock(
+        [
+            _completion_response(
+                tool_calls=[_tool_call("GetLiveContext", "{}")]
+            ),
+            openai.APIError(
+                message="boom after read-only tool",
+                request=MagicMock(),
+                body=None,
+            ),
+            _completion_response("Fallback after context lookup."),
+        ]
+    )
+
+    chat_log = ChatLog(hass=hass, conversation_id="conv-readonly-fb")
+    chat_log.llm_api = _mock_llm_api(hass, tool)
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="What is on?")
+    )
+
     await entity._async_handle_chat_log(  # noqa: SLF001
         chat_log,
         model="grok-4.3-latest",
@@ -393,25 +487,68 @@ async def test_conversation_fallback_does_not_inherit_partial_tools(
             CONF_CHAT_MODEL: "grok-4.3-latest",
             CONF_FALLBACK_MODEL: "grok-4.6",
         },
-        messages=messages,
+        messages=[
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "What is on?"},
+        ],
         agent_id=entity.entity_id,
         service="conversation",
         fallback_model="grok-4.6",
     )
 
-    # Tool ran once on the primary attempt
-    assert tool.calls == [{"action": "turn_on"}]
-    # Third call is the fallback's first request — must be clean (no tool roles)
-    fallback_kwargs = mock_openai_client.chat.completions.create.await_args_list[2].kwargs
-    assert fallback_kwargs["model"] == "grok-4.6"
-    roles = [m.get("role") for m in fallback_kwargs["messages"]]
-    assert "tool" not in roles
-    assert roles.count("assistant") == 0 or all(
-        not m.get("tool_calls")
-        for m in fallback_kwargs["messages"]
-        if m.get("role") == "assistant"
+    assert tool.calls == [{}]
+    models = [
+        c.kwargs["model"]
+        for c in mock_openai_client.chat.completions.create.await_args_list
+    ]
+    assert models == ["grok-4.3-latest", "grok-4.3-latest", "grok-4.6"]
+    assert any(
+        isinstance(c, conversation.AssistantContent)
+        and c.content == "Fallback after context lookup."
+        for c in chat_log.content
     )
-    assert roles == ["system", "user"]
+
+
+async def test_conversation_local_error_does_not_use_fallback(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Unexpected local errors must not fall through to the fallback (#82 AC-4)."""
+    entity = _conversation_entity(hass, mock_config_entry)
+
+    mock_openai_client.chat.completions.create = _streaming_create_mock(
+        [
+            RuntimeError("local bug"),
+            _completion_response("Should not reach fallback."),
+        ]
+    )
+
+    chat_log = ChatLog(hass=hass, conversation_id="conv-local-err")
+    chat_log.async_add_user_content(conversation.UserContent(content="Hi"))
+
+    with pytest.raises(RuntimeError, match="local bug"):
+        await entity._async_handle_chat_log(  # noqa: SLF001
+            chat_log,
+            model="grok-4.3-latest",
+            options={
+                CONF_CHAT_MODEL: "grok-4.3-latest",
+                CONF_FALLBACK_MODEL: "grok-4.6",
+            },
+            messages=[
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": "Hi"},
+            ],
+            agent_id=entity.entity_id,
+            service="conversation",
+            fallback_model="grok-4.6",
+        )
+
+    assert mock_openai_client.chat.completions.create.await_count == 1
+    assert (
+        mock_openai_client.chat.completions.create.await_args_list[0].kwargs["model"]
+        == "grok-4.3-latest"
+    )
 
 
 async def test_invalid_tool_argument_json_returns_error(
