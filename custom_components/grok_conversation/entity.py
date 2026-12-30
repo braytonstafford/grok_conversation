@@ -1742,7 +1742,11 @@ class GrokBaseLLMEntity(Entity):
                 if stored_id:
                     previous_response_id = stored_id
                     input_items = latest_user_responses_input(full_input_items)
-                    instructions = None
+                    # Keep instructions so volatile home/time context still
+                    # reaches the model on chained turns (#85). Mid-turn tool
+                    # rounds below still clear instructions once the chain is
+                    # established within this turn.
+                    instructions = full_instructions
                     replay_base = list(input_items)
                     chained_from_memory = True
 
@@ -1762,7 +1766,10 @@ class GrokBaseLLMEntity(Entity):
                 client,
                 model=model,
                 input_items=input_items,
-                instructions=instructions if previous_response_id is None else None,
+                # Cross-turn memory may still pass instructions (volatile
+                # home/time context). Mid-turn tool rounds set instructions
+                # to None before calling.
+                instructions=instructions,
                 max_tokens=options.get(CONF_MAX_TOKENS, default_max_tokens),
                 temperature=options.get(
                     CONF_TEMPERATURE, RECOMMENDED_TEMPERATURE

@@ -31,6 +31,7 @@ from custom_components.grok_conversation.response_memory import (
     latest_user_responses_input,
     memory_store_key,
     responses_memory_fingerprint,
+    strip_volatile_home_context,
 )
 
 from test_conversation import _conversation_entity
@@ -126,6 +127,60 @@ def test_fingerprint_includes_model_and_full_tools() -> None:
         responses_memory_fingerprint("p", params_b, model="m")
     )
     assert RESPONSE_MEMORY_TTL_SECONDS == 30 * 24 * 60 * 60
+
+
+def test_strip_volatile_home_context_removes_time_presence_weather() -> None:
+    """Only time / presence / weather lines are stripped (#85)."""
+    raw = (
+        "You are helpful.\n"
+        "Home Assistant timezone: America/Chicago.\n"
+        "Current local time: Wednesday 2026-12-30 19:01.\n"
+        "Person presence: Brayton=home, Guest=not_home.\n"
+        "Weather entity weather.home: cloudy, 42°F.\n"
+        "Stay concise."
+    )
+    stripped = strip_volatile_home_context(raw)
+    assert "Current local time:" not in stripped
+    assert "Person presence:" not in stripped
+    assert "Weather entity " not in stripped
+    assert "You are helpful." in stripped
+    assert "Home Assistant timezone: America/Chicago." in stripped
+    assert "Stay concise." in stripped
+    assert strip_volatile_home_context(None) == ""
+    assert strip_volatile_home_context("") == ""
+
+
+def test_fingerprint_ignores_volatile_home_context() -> None:
+    """Minute/presence/weather changes alone keep the same fingerprint (#85)."""
+    tools = [{"type": "web_search"}]
+    t1 = (
+        "You are helpful.\n"
+        "Current local time: Wednesday 2026-12-30 19:01.\n"
+        "Person presence: Brayton=home.\n"
+        "Weather entity weather.home: cloudy, 42°F."
+    )
+    t2 = (
+        "You are helpful.\n"
+        "Current local time: Wednesday 2026-12-30 19:02.\n"
+        "Person presence: Brayton=not_home.\n"
+        "Weather entity weather.home: rainy, 40°F."
+    )
+    assert responses_memory_fingerprint(t1, tools, model="grok-4.3") == (
+        responses_memory_fingerprint(t2, tools, model="grok-4.3")
+    )
+    # Stable prompt / location still invalidate.
+    t3 = (
+        "You are witty.\n"
+        "Current local time: Wednesday 2026-12-30 19:02.\n"
+    )
+    assert responses_memory_fingerprint(t1, tools, model="grok-4.3") != (
+        responses_memory_fingerprint(t3, tools, model="grok-4.3")
+    )
+    loc1 = "Home Assistant timezone: America/Chicago.\nCurrent local time: A."
+    loc2 = "Home Assistant timezone: America/New_York.\nCurrent local time: B."
+    assert responses_memory_fingerprint(loc1, None, model="m") != (
+        responses_memory_fingerprint(loc2, None, model="m")
+    )
 
 
 def test_latest_user_responses_input() -> None:
@@ -260,7 +315,8 @@ async def test_response_memory_stores_and_chains(
     assert second_kwargs.get("store") is True
     assert second_kwargs.get("previous_response_id") == "resp_1"
     assert second_kwargs["input"] == [{"role": "user", "content": "Follow up"}]
-    assert second_kwargs.get("instructions") in (None, "")
+    # Stable prompt is resent so volatile home/time context can update (#85).
+    assert second_kwargs.get("instructions") == "You are helpful."
 
 
 async def test_response_memory_model_change_forces_full_replay(
@@ -546,3 +602,180 @@ async def test_response_memory_document_turn_does_not_chain(
     follow = mock_openai_client.responses.create.await_args_list[-1].kwargs
     assert follow.get("previous_response_id") is None
     assert follow.get("store") is True
+
+
+def _home_context_system(minute: int, *, presence: str = "home") -> str:
+    """Build a system prompt with volatile home-context lines."""
+    return (
+        "You are helpful.\n"
+        "Home Assistant timezone: America/Chicago.\n"
+        f"Current local time: Wednesday 2026-12-30 19:{minute:02d}.\n"
+        f"Person presence: Brayton={presence}.\n"
+        f"Weather entity weather.home: cloudy, {40 + minute}°F."
+    )
+
+
+async def test_response_memory_survives_home_context_change(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Time/presence/weather changes alone keep previous_response_id (#85 AC-1)."""
+    entity = _conversation_entity(hass, mock_config_entry)
+
+    mock_openai_client.responses.create = AsyncMock(
+        side_effect=[
+            _responses_payload(text="First.", response_id="resp_ctx1"),
+            _responses_payload(text="Second.", response_id="resp_ctx2"),
+        ]
+    )
+
+    sys1 = _home_context_system(1, presence="home")
+    chat_log = ChatLog(hass=hass, conversation_id="conv-mem-ctx")
+    chat_log.async_add_user_content(conversation.UserContent(content="Hello"))
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log,
+        model="grok-4.3-latest",
+        options={
+            CONF_CHAT_MODEL: "grok-4.3-latest",
+            CONF_FALLBACK_MODEL: "",
+            CONF_RESPONSE_MEMORY: True,
+        },
+        messages=[
+            {"role": "system", "content": sys1},
+            {"role": "user", "content": "Hello"},
+        ],
+        agent_id=entity.entity_id,
+        service="conversation",
+        fallback_model="",
+        response_memory=True,
+    )
+
+    sys2 = _home_context_system(2, presence="not_home")
+    assert responses_memory_fingerprint(
+        sys1, None, model="grok-4.3-latest"
+    ) == responses_memory_fingerprint(sys2, None, model="grok-4.3-latest")
+
+    chat_log2 = ChatLog(hass=hass, conversation_id="conv-mem-ctx")
+    chat_log2.async_add_user_content(conversation.UserContent(content="What time?"))
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log2,
+        model="grok-4.3-latest",
+        options={
+            CONF_CHAT_MODEL: "grok-4.3-latest",
+            CONF_FALLBACK_MODEL: "",
+            CONF_RESPONSE_MEMORY: True,
+        },
+        messages=[
+            {"role": "system", "content": sys2},
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "First."},
+            {"role": "user", "content": "What time?"},
+        ],
+        agent_id=entity.entity_id,
+        service="conversation",
+        fallback_model="",
+        response_memory=True,
+    )
+
+    second = mock_openai_client.responses.create.await_args_list[1].kwargs
+    assert second.get("previous_response_id") == "resp_ctx1"
+    assert second.get("store") is True
+    assert second["input"] == [{"role": "user", "content": "What time?"}]
+    # Volatile context still reaches the model on the chained turn.
+    instructions = second.get("instructions") or ""
+    assert "Current local time: Wednesday 2026-12-30 19:02." in instructions
+    assert "Person presence: Brayton=not_home." in instructions
+    assert "Weather entity weather.home: cloudy, 42°F." in instructions
+    assert "You are helpful." in instructions
+
+
+async def test_response_memory_resets_when_stable_prompt_changes(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Configured prompt change starts a new chain even with home context (#85 AC-2)."""
+    entity = _conversation_entity(hass, mock_config_entry)
+    store: ResponseMemoryStore = hass.data[DOMAIN][mock_config_entry.entry_id][
+        "response_memory"
+    ]
+    sub_id = entity._response_memory_subentry_id()  # noqa: SLF001
+
+    mock_openai_client.responses.create = AsyncMock(
+        side_effect=[
+            _responses_payload(text="A.", response_id="resp_stable1"),
+            _responses_payload(text="B.", response_id="resp_stable2"),
+        ]
+    )
+
+    sys_home = _home_context_system(5)
+    chat_log = ChatLog(hass=hass, conversation_id="conv-mem-stable")
+    chat_log.async_add_user_content(conversation.UserContent(content="Hi"))
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log,
+        model="grok-4.3-latest",
+        options={
+            CONF_CHAT_MODEL: "grok-4.3-latest",
+            CONF_FALLBACK_MODEL: "",
+            CONF_RESPONSE_MEMORY: True,
+            CONF_LIVE_SEARCH: "off",
+        },
+        messages=[
+            {"role": "system", "content": sys_home},
+            {"role": "user", "content": "Hi"},
+        ],
+        agent_id=entity.entity_id,
+        service="conversation",
+        fallback_model="",
+        response_memory=True,
+    )
+    assert store.get(
+        "conv-mem-stable",
+        responses_memory_fingerprint(
+            sys_home, None, model="grok-4.3-latest"
+        ),
+        subentry_id=sub_id,
+    ) == "resp_stable1"
+
+    # Prompt change (stable portion) → full replay despite unchanged volatile lines.
+    sys_new = sys_home.replace("You are helpful.", "You are a pirate.")
+    chat_log2 = ChatLog(hass=hass, conversation_id="conv-mem-stable")
+    chat_log2.async_add_user_content(conversation.UserContent(content="Again"))
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log2,
+        model="grok-4.3-latest",
+        options={
+            CONF_CHAT_MODEL: "grok-4.3-latest",
+            CONF_FALLBACK_MODEL: "",
+            CONF_RESPONSE_MEMORY: True,
+            CONF_LIVE_SEARCH: "off",
+        },
+        messages=[
+            {"role": "system", "content": sys_new},
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "A."},
+            {"role": "user", "content": "Again"},
+        ],
+        agent_id=entity.entity_id,
+        service="conversation",
+        fallback_model="",
+        response_memory=True,
+    )
+    prompt_kwargs = mock_openai_client.responses.create.await_args_list[1].kwargs
+    assert prompt_kwargs.get("previous_response_id") is None
+    assert prompt_kwargs.get("store") is True
+    assert any(
+        isinstance(i, dict) and i.get("role") == "user" and i.get("content") == "Hi"
+        for i in prompt_kwargs["input"]
+    )
+
+
+async def test_response_memory_default_remains_off() -> None:
+    """Server-side memory stays opt-in (#85 NG-1)."""
+    from custom_components.grok_conversation.const import (
+        RECOMMENDED_RESPONSE_MEMORY,
+    )
+
+    assert RECOMMENDED_RESPONSE_MEMORY is False
+

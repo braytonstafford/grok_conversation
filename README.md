@@ -69,7 +69,7 @@ Opt-in per conversation subentry (**Configure → Server-side conversation memor
 - Compatible with HA tool calls, in-loop Live Search, code interpreter, and Assist streaming — those still use the Responses loop; memory only changes how history is continued across turns.
 - **Document / PDF turns** upload Files API ids that are deleted when the turn ends, so those turns do **not** leave a chainable id (the next turn does a full replay).
 - If the stored id is expired or rejected, Assist clears it and retries **once** with a full history replay (the retry does not consume a tool-iteration slot).
-- The stored id is cleared when the **model**, system prompt, or tool definitions/filters change (fingerprint mismatch), including auto model routing between turns.
+- The stored id is cleared when the **model**, configured system prompt, or tool definitions/filters change (fingerprint mismatch), including auto model routing between turns. Volatile **home context** (local time, person presence, weather) is excluded from the fingerprint so minute-to-minute or presence changes do not break the chain; follow-up turns still send the current instructions so that context reaches the model (#85).
 - `store=true` is sent only when this option is on; with the option off, Responses requests omit `store` (unchanged from prior behavior).
 
 ### Custom tools (YAML)
@@ -327,6 +327,8 @@ Do not install both plugins in one environment — they supply overlapping fixtu
 ---
 
 ## Version
+
+**Unreleased** — Server-side conversation memory no longer resets when only the time/date or home-state context changes; the fingerprint ignores volatile home-context lines while follow-up turns still send current instructions to the model. Changing the configured prompt, model, or tools still starts a new chain (#85).
 
 **Unreleased** — Keep conversation image/file attachments on every Chat Completions round after tool calls (streaming and non-streaming), including when the user message content is already a list; Responses document turns continue to chain the uploaded file via `previous_response_id` (or keep it on id-less replay) (#84).
 

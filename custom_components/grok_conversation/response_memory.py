@@ -149,13 +149,47 @@ class ResponseMemoryStore:
         self._by_key.clear()
 
 
+# Lines injected by home context (conversation._build_factual_context). These
+# change every minute / when presence or weather updates and must not break
+# previous_response_id chaining (#85).
+_VOLATILE_HOME_CONTEXT_PREFIXES = (
+    "Current local time:",
+    "Person presence:",
+    "Weather entity ",
+)
+
+
+def strip_volatile_home_context(instructions: str | None) -> str:
+    """Remove time / presence / weather lines from instructions.
+
+    Used so the response-memory fingerprint ignores volatile home context while
+    the live request can still send the current values to the model.
+    """
+    if not instructions:
+        return ""
+    kept: list[str] = []
+    for line in instructions.splitlines():
+        stripped = line.strip()
+        if any(stripped.startswith(prefix) for prefix in _VOLATILE_HOME_CONTEXT_PREFIXES):
+            continue
+        kept.append(line)
+    text = "\n".join(kept)
+    while "\n\n\n" in text:
+        text = text.replace("\n\n\n", "\n\n")
+    return text.strip()
+
+
 def responses_memory_fingerprint(
     instructions: str | None,
     tools: list[dict[str, Any]] | None,
     *,
     model: str | None = None,
 ) -> str:
-    """Hash model + instructions + full tool specs for invalidation."""
+    """Hash model + stable instructions + full tool specs for invalidation.
+
+    Volatile home-context lines (local time, person presence, weather) are
+    excluded so minute-to-minute or presence changes do not clear the chain.
+    """
     tool_sig: list[Any] = []
     for tool in tools or []:
         if isinstance(tool, dict):
@@ -171,7 +205,7 @@ def responses_memory_fingerprint(
     )
     payload = {
         "model": (model or "").strip(),
-        "instructions": instructions or "",
+        "instructions": strip_volatile_home_context(instructions),
         "tools": tool_sig,
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
