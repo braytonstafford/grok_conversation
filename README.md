@@ -326,6 +326,8 @@ Do not install both plugins in one environment — they supply overlapping fixtu
 
 ## Version
 
+**Unreleased** — Fix API key validation so setup and the config flow actually await `models.list` (the previous executor path discarded the awaitable and never checked the key). Rejected keys raise `ConfigEntryAuthFailed` and start a reauth flow; replacing the key reloads the existing entry and its subentries. Connection failures still raise `ConfigEntryNotReady`. (#77)
+
 **Unreleased** — Treat aiohttp `TimeoutError` like other voice network failures (#79): the setup Voice probe returns unavailable and logs a warning so conversation / AI Task / TTS / STT still load; unary TTS and STT wrap timeouts as `XAIVoiceError` (streaming TTS fallback unchanged). `asyncio.CancelledError` is not swallowed.
 
 **Unreleased** — Don't log conversation user text at INFO (#81): Assist turn logs keep mode/device_id metadata at INFO and move the user message (and sqlite rendered-query text) to DEBUG.
