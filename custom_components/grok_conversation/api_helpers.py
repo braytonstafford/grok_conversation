@@ -13,6 +13,38 @@ from urllib.parse import urlparse
 import openai
 from homeassistant.exceptions import HomeAssistantError
 
+
+def is_xai_auth_error(err: BaseException) -> bool:
+    """Return True when an OpenAI SDK error means the xAI API key is rejected.
+
+    xAI's live ``GET /v1/models`` often returns HTTP 400 ``invalid-argument``
+    with an "Incorrect API key provided" message (SDK: ``BadRequestError``)
+    instead of 401. Permission / blocked-key failures use 403
+    (``PermissionDeniedError``). Only those specific 400s count as auth
+    failures — other BadRequestErrors do not.
+    """
+    if isinstance(err, openai.AuthenticationError):
+        return True
+    if isinstance(err, openai.PermissionDeniedError):
+        return True
+    if not isinstance(err, openai.BadRequestError):
+        return False
+
+    pieces: list[str] = []
+    body = getattr(err, "body", None)
+    if isinstance(body, str):
+        pieces.append(body)
+    elif isinstance(body, dict):
+        for key in ("error", "message", "code"):
+            value = body.get(key)
+            if value is not None:
+                pieces.append(str(value))
+        pieces.append(str(body))
+    pieces.append(str(err))
+
+    lowered = " ".join(pieces).lower()
+    return "incorrect api key" in lowered or "invalid api key" in lowered
+
 from .const import (
     CODE_INTERPRETER_USD_PER_CALL,
     CONF_SEARCH_ALLOWED_DOMAINS,

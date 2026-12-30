@@ -5,12 +5,22 @@
       "invalid_auth": "Invalid authentication",
       "unknown": "Unexpected error"
     },
+    "abort": {
+      "already_configured": "Service is already configured",
+      "reauth_successful": "Re-authentication was successful"
+    },
     "step": {
       "user": {
         "data": {
           "api_key": "API Key"
         },
         "description": "Enter your xAI API key from the xAI console. The same key powers Conversation, TTS, and STT (Voice API access is checked automatically)."
+      },
+      "reauth_confirm": {
+        "data": {
+          "api_key": "API Key"
+        },
+        "description": "The xAI API key is no longer valid. Enter an updated key to restore the integration."
       }
     }
   },

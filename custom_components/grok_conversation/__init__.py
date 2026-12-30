@@ -26,6 +26,7 @@ from homeassistant.core import (
     SupportsResponse,
 )
 from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
     ConfigEntryNotReady,
     HomeAssistantError,
     ServiceValidationError,
@@ -46,6 +47,7 @@ from .api_helpers import (
     async_chat_completion,
     async_responses_completion,
     extract_usage,
+    is_xai_auth_error,
     search_filters_from_options,
 )
 from .config_flow import (
@@ -1418,11 +1420,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: OpenAIConfigEntry) -> bo
     _ = await hass.async_add_executor_job(client.platform_headers)
 
     try:
-        await hass.async_add_executor_job(client.with_options(timeout=10.0).models.list)
-    except openai.AuthenticationError as err:
-        LOGGER.error("Invalid API key: %s", err)
-        return False
+        # AsyncOpenAI.models.list must be awaited; running it via an executor
+        # only returns a coroutine and never sends the request.
+        await client.models.list(timeout=10.0)
     except openai.OpenAIError as err:
+        # xAI may reject keys with 401, 403, or 400 invalid-argument
+        # ("Incorrect API key provided") — classify those as auth failures.
+        if is_xai_auth_error(err):
+            LOGGER.error("Invalid API key: %s", type(err).__name__)
+            raise ConfigEntryAuthFailed(err) from err
         raise ConfigEntryNotReady(err) from err
 
     entry.runtime_data = client

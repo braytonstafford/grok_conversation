@@ -15,7 +15,16 @@
                   "organization": "Organization",
                   "skip_authentication": "Azonosítás átugrása"
               }
+          },
+          "reauth_confirm": {
+              "data": {
+                  "api_key": "API Key"
+              },
+              "description": "The xAI API key is no longer valid. Enter an updated key to restore the integration."
           }
+      },
+      "abort": {
+          "reauth_successful": "Re-authentication was successful"
       }
   },
   "options": {
