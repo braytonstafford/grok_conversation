@@ -8,11 +8,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import openai
 import pytest
+import voluptuous as vol
 from homeassistant.components import conversation
 from homeassistant.components.conversation.chat_log import ChatLog
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import llm
+from homeassistant.helpers import llm, selector
 from ha_testing import MockConfigEntry
 
 from custom_components.grok_conversation.api_helpers import (
@@ -30,6 +31,7 @@ from custom_components.grok_conversation.entity import (
 )
 from custom_components.grok_conversation.exceptions import TokenLengthExceededError
 
+from test_ai_task import _structure_schema
 from test_conversation import (
     ClosableStream,
     _ReadOnlyRecordingTool,
@@ -821,5 +823,65 @@ async def test_streaming_interleaved_parallel_tool_calls_execute(
         '{"action":"on"}',
         '{"action":"off"}',
     ]
+    streams = mock_openai_client.chat.completions.create.stream_returns
+    assert all(s.closed for s in streams)
+
+
+async def test_streaming_keeps_response_format_after_tool_call(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """Streaming Chat Completions keeps response_format after tool rounds (#83)."""
+    tool = _RecordingTool()
+    entity = _conversation_entity(hass, mock_config_entry)
+
+    mock_openai_client.chat.completions.create = _streaming_create_mock(
+        [
+            _completion_response(
+                tool_calls=[_tool_call("test_light", '{"action":"turn_on"}')]
+            ),
+            _completion_response('{"cars": 3, "notes": "driveway"}'),
+        ]
+    )
+
+    chat_log = ChatLog(hass=hass, conversation_id="conv-stream-struct")
+    chat_log.llm_api = _mock_llm_api(hass, tool)
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="How many cars?")
+    )
+
+    await entity._async_handle_chat_log(  # noqa: SLF001
+        chat_log,
+        structure=_structure_schema(
+            {
+                vol.Required("cars"): selector.selector({"number": {}}),
+                vol.Optional("notes"): selector.selector({"text": {}}),
+            }
+        ),
+        structure_name="Driveway check",
+        model="grok-4.3-latest",
+        options={CONF_CHAT_MODEL: "grok-4.3-latest", CONF_FALLBACK_MODEL: ""},
+        messages=[
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "How many cars?"},
+        ],
+        agent_id=entity.entity_id,
+        service="conversation",
+        fallback_model="",
+    )
+
+    assert tool.calls == [{"action": "turn_on"}]
+    assert mock_openai_client.chat.completions.create.await_count == 2
+    for call in mock_openai_client.chat.completions.create.await_args_list:
+        assert call.kwargs.get("stream") is True
+        rf = call.kwargs.get("response_format")
+        assert rf is not None
+        assert rf["type"] == "json_schema"
+        assert rf["json_schema"]["name"] == "driveway_check"
+        assert rf["json_schema"]["strict"] is True
+    assert mock_openai_client.chat.completions.create.await_args_list[1].kwargs.get(
+        "tools"
+    ) is None
     streams = mock_openai_client.chat.completions.create.stream_returns
     assert all(s.closed for s in streams)
