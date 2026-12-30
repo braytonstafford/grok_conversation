@@ -128,15 +128,13 @@ def _unwrap_llm_tool(tool: Any) -> Any:
     return current
 
 
-def _tool_base_name(name: str) -> str:
-    """Strip a MergedAPI ``namespace__`` prefix when present."""
-    if "__" in name:
-        return name.rsplit("__", 1)[-1]
-    return name
-
-
 def _tool_is_read_only(tool: Any) -> bool:
-    """Return True when a tool is known not to change device state."""
+    """Return True when a tool is known not to change device state.
+
+    Only an explicit ``annotations.read_only`` / template action, or an
+    *exact* known Assist name on the unwrapped tool, counts. Prefixed
+    names such as ``mcp__GetLiveContext`` are state-changing.
+    """
     tool = _unwrap_llm_tool(tool)
     annotations = getattr(tool, "annotations", None)
     if annotations is not None:
@@ -149,7 +147,7 @@ def _tool_is_read_only(tool: Any) -> bool:
     if getattr(tool, "is_template_action", False):
         return True
     name = getattr(tool, "name", None) or ""
-    return _tool_base_name(name) in _READ_ONLY_TOOL_NAMES
+    return name in _READ_ONLY_TOOL_NAMES
 
 
 def _tool_name_is_state_changing(
@@ -159,12 +157,10 @@ def _tool_name_is_state_changing(
     if not tool_name:
         return True
     tool = tools_by_name.get(tool_name)
-    if tool is None:
-        base = _tool_base_name(tool_name)
-        tool = tools_by_name.get(base)
     if tool is not None:
         return not _tool_is_read_only(tool)
-    return _tool_base_name(tool_name) not in _READ_ONLY_TOOL_NAMES
+    # Unknown / MCP-prefixed names are state-changing. Do not strip ``__``.
+    return tool_name not in _READ_ONLY_TOOL_NAMES
 
 
 def _chat_log_tools_by_name(chat_log: conversation.ChatLog) -> dict[str, Any]:
@@ -217,6 +213,76 @@ def _chat_log_ran_state_changing_tool(
     return False
 
 
+def _append_synthetic_tool_result(
+    chat_log: conversation.ChatLog,
+    *,
+    agent_id: str,
+    tool_call_id: str,
+    tool_name: str,
+    error: BaseException,
+) -> None:
+    """Append a synthetic error tool result compatible with HA 2026.7+."""
+    payload: dict[str, Any] = {
+        "error": type(error).__name__,
+        "error_text": str(error)
+        or "Tool call interrupted before a result was recorded.",
+    }
+    fields = getattr(conversation.ToolResultContent, "__dataclass_fields__", {})
+    kwargs: dict[str, Any] = {
+        "agent_id": agent_id,
+        "tool_call_id": tool_call_id,
+        "tool_name": tool_name,
+    }
+    if "result" in fields and ToolResult is not None:
+        kwargs["result"] = ToolResult(data=payload, error=True)
+    else:
+        kwargs["tool_result"] = payload
+    chat_log.content.append(conversation.ToolResultContent(**kwargs))
+
+
+def _ensure_tool_results_for_retained_history(
+    chat_log: conversation.ChatLog,
+    checkpoint: int,
+    *,
+    agent_id: str,
+    error: BaseException,
+) -> None:
+    """Fill missing tool results so retained history is API-replayable.
+
+    A tool that raises after dispatch can leave ``AssistantContent.tool_calls``
+    without a matching ``ToolResultContent``. The next Assist turn would
+    replay that unpaired call and xAI/OpenAI would reject it.
+    """
+    answered: set[str] = set()
+    for content in chat_log.content[checkpoint:]:
+        if isinstance(content, conversation.ToolResultContent):
+            call_id = getattr(content, "tool_call_id", None) or ""
+            if call_id:
+                answered.add(call_id)
+
+    for content in chat_log.content[checkpoint:]:
+        if not isinstance(content, conversation.AssistantContent):
+            continue
+        content_agent = getattr(content, "agent_id", None) or agent_id
+        for tool_call in getattr(content, "tool_calls", None) or ():
+            call_id = getattr(tool_call, "id", None) or ""
+            if not call_id or call_id in answered:
+                continue
+            tool_name = (
+                getattr(tool_call, "tool_name", None)
+                or getattr(tool_call, "name", None)
+                or "unknown"
+            )
+            _append_synthetic_tool_result(
+                chat_log,
+                agent_id=content_agent,
+                tool_call_id=call_id,
+                tool_name=str(tool_name),
+                error=error,
+            )
+            answered.add(call_id)
+
+
 def _httpx_error_kind(err: BaseException) -> Literal["timeout", "connection"] | None:
     """Classify raw httpx / httpx2 transport errors from stream iteration."""
     for cls in type(err).mro():
@@ -262,12 +328,27 @@ def _synthetic_httpx_request() -> Any:
     )
 
 
+def _request_from_transport_error(err: BaseException) -> Any:
+    """Return the httpx request on ``err``, or a synthetic placeholder.
+
+    httpx/httpx2 ``.request`` is a property that raises ``RuntimeError`` when
+    no request was attached — ``getattr(..., None)`` still invokes it.
+    """
+    try:
+        request = err.request  # type: ignore[attr-defined]
+    except (AttributeError, RuntimeError):
+        request = None
+    if request is not None:
+        return request
+    return _synthetic_httpx_request()
+
+
 def _map_stream_transport_error(err: BaseException) -> openai.OpenAIError | None:
     """Map a raw httpx transport error to an OpenAI API connection/timeout."""
     kind = _httpx_error_kind(err)
     if kind is None:
         return None
-    request = getattr(err, "request", None) or _synthetic_httpx_request()
+    request = _request_from_transport_error(err)
     if kind == "timeout":
         return openai.APITimeoutError(request=request)
     return openai.APIConnectionError(
@@ -1434,7 +1515,15 @@ class GrokBaseLLMEntity(Entity):
                     if ran_state_changing:
                         blocked_after_actions = True
                         # Keep tool history so the user can see what already
-                        # ran before retrying (SF2).
+                        # ran before retrying (SF2). Pair any dispatched
+                        # calls that lack a result so the next turn is
+                        # API-replayable.
+                        _ensure_tool_results_for_retained_history(
+                            chat_log,
+                            content_checkpoint,
+                            agent_id=agent,
+                            error=err,
+                        )
                         LOGGER.warning(
                             "Model %s failed after a state-changing tool "
                             "(%s); not trying fallback to avoid repeating "

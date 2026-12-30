@@ -16,7 +16,9 @@ from custom_components.grok_conversation.const import (
 from custom_components.grok_conversation.entity import (
     _READ_ONLY_TOOL_NAMES,
     _httpx_error_kind,
+    _map_stream_transport_error,
     _tool_is_read_only,
+    _tool_name_is_state_changing,
     _unwrap_llm_tool,
     model_supports_vision,
     resolve_vision_model,
@@ -219,3 +221,50 @@ def test_httpx_error_kind_classifies_timeout_and_transport() -> None:
     assert _httpx_error_kind(timeout) == "timeout"
     assert _httpx_error_kind(disconnect) == "connection"
     assert _httpx_error_kind(RuntimeError("nope")) is None
+
+
+def test_mcp_prefixed_names_are_state_changing_without_annotation() -> None:
+    """Unannotated mcp__/script__ names must not inherit Assist read-only."""
+    from types import SimpleNamespace
+
+    assert not _tool_is_read_only(SimpleNamespace(name="mcp__GetLiveContext"))
+    assert not _tool_is_read_only(SimpleNamespace(name="script__GetState"))
+    assert _tool_name_is_state_changing("mcp__GetLiveContext", {})
+    assert _tool_name_is_state_changing("script__GetState", {})
+    assert not _tool_name_is_state_changing("GetLiveContext", {})
+    # Registered unannotated mcp tool is still a write.
+    mcp_tool = SimpleNamespace(name="mcp__GetLiveContext")
+    assert _tool_name_is_state_changing(
+        "mcp__GetLiveContext", {"mcp__GetLiveContext": mcp_tool}
+    )
+
+
+def test_map_stream_transport_error_without_request_uses_placeholder() -> None:
+    """httpx errors with no attached request must not raise RuntimeError."""
+    import importlib
+
+    import openai
+
+    mod = None
+    for name in ("httpx", "httpx2"):
+        try:
+            mod = importlib.import_module(name)
+            break
+        except ImportError:
+            continue
+    if mod is None:
+        pytest.skip("httpx not installed")
+
+    # Construct without a request — accessing .request raises RuntimeError.
+    err = mod.ReadTimeout("read timed out", request=None)
+    with pytest.raises(RuntimeError):
+        _ = err.request
+
+    mapped = _map_stream_transport_error(err)
+    assert isinstance(mapped, openai.APITimeoutError)
+    assert mapped.request is not None
+
+    disconnect = mod.RemoteProtocolError("server disconnected", request=None)
+    mapped_conn = _map_stream_transport_error(disconnect)
+    assert isinstance(mapped_conn, openai.APIConnectionError)
+    assert mapped_conn.request is not None
