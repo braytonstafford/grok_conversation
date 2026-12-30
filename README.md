@@ -328,6 +328,8 @@ Do not install both plugins in one environment — they supply overlapping fixtu
 
 ## Version
 
+**Unreleased** — Keep conversation image/file attachments on every Chat Completions round after tool calls (streaming and non-streaming), including when the user message content is already a list; Responses document turns continue to chain the uploaded file via `previous_response_id` (or keep it on id-less replay) (#84).
+
 **Unreleased** — Keep structured AI Task `text.format` / `response_format` on every model round after tool calls (Responses document path and Chat Completions), including when the tool round had no assistant text (#83). Unstructured Responses turns no longer drop tools or forward the model reply as a plain `text` string on follow-ups — they omit `text` and keep tools available so further tool calls remain possible.
 
 **Unreleased** — Don't retry the fallback model after a state-changing Assist/custom tool has already been dispatched on the primary (Chat Completions and Responses); keep the tool history (with synthetic error results for interrupted calls so the next turn is API-replayable) and warn that actions may already have run. Mid-stream httpx timeouts/disconnects still fall back when no write ran; unannotated `mcp__*` tools count as writes. Unexpected local errors no longer fall through to the fallback (#82).
