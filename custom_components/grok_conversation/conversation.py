@@ -26,7 +26,7 @@ from .api_helpers import (
     search_filters_from_options,
     should_use_live_search,
 )
-from .log_privacy import exception_log_meta, log_exception_at
+from .log_privacy import exception_log_meta, format_ha_error, log_exception_at
 from .response_memory import flatten_generated_value
 from .const import (
     CONF_AUTO_MODEL_ROUTING,
@@ -742,7 +742,12 @@ class OpenAIConversationEntity(
             except HomeAssistantError:
                 raise
             except openai.OpenAIError as err:
-                raise HomeAssistantError(f"Error talking to xAI: {err}") from err
+                LOGGER.debug(
+                    "Error talking to xAI (search path) detail: %s", err, exc_info=True
+                )
+                raise HomeAssistantError(
+                    format_ha_error("Error talking to xAI", err)
+                ) from err
 
             intent_response = intent.IntentResponse(language=user_input.language)
             speech = self._pick_speech_content(chat_log)
@@ -958,7 +963,10 @@ class OpenAIConversationEntity(
         except HomeAssistantError:
             raise
         except openai.OpenAIError as err:
-            raise HomeAssistantError(f"Error talking to xAI: {err}") from err
+            LOGGER.debug("Error talking to xAI detail: %s", err, exc_info=True)
+            raise HomeAssistantError(
+                format_ha_error("Error talking to xAI", err)
+            ) from err
 
         intent_response = intent.IntentResponse(language=user_input.language)
         speech = self._pick_speech_content(chat_log)

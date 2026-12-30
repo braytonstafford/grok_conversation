@@ -301,11 +301,13 @@ async def test_entity_stream_fallback_timeout_raises_home_assistant_error(
 
     request = tts_mod._TTSAudioRequest("en", {ATTR_VOICE: "eve"}, message_gen())
     response = await entity.async_stream_tts_audio(request)
-    with pytest.raises(HomeAssistantError, match="network error") as excinfo:
+    with pytest.raises(HomeAssistantError, match="xAI TTS fallback error") as excinfo:
         async for _ in response.data_gen:
             pass
-    assert isinstance(excinfo.value.__cause__, XAIVoiceError)
-    assert isinstance(excinfo.value.__cause__.__cause__, TimeoutError)
+    # Message is metadata-only; cause suppressed so HA ERROR logs cannot leak
+    # the original XAIVoiceError body via __cause__.
+    assert "XAIVoiceError" in str(excinfo.value)
+    assert excinfo.value.__cause__ is None
 
 
 @pytest.mark.asyncio

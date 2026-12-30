@@ -362,7 +362,7 @@ async def test_tts_error_does_not_log_voice_payload(
     caplog.clear()
     with (
         caplog.at_level(logging.DEBUG),
-        pytest.raises(HomeAssistantError),
+        pytest.raises(HomeAssistantError) as excinfo,
     ):
         await entity.async_get_tts_audio(
             f"Speak {SENTINEL_USER}",
@@ -370,10 +370,89 @@ async def test_tts_error_does_not_log_voice_payload(
             {ATTR_VOICE: "eve"},
         )
 
+    assert SENTINEL_VOICE not in str(excinfo.value)
+    assert "XAIVoiceError" in str(excinfo.value)
+    assert excinfo.value.__cause__ is None
     warning_plus = _warning_plus_text(caplog)
     assert "xAI TTS error" in warning_plus
     assert "XAIVoiceError" in warning_plus
     _assert_absent_at_info_or_above(caplog, SENTINEL_VOICE, SENTINEL_USER)
+    assert SENTINEL_VOICE in _debug_text(caplog)
+
+
+async def test_tts_ha_pipeline_does_not_log_voice_payload(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HA TTS manager ERROR path omits xAI response body (#91 MF1)."""
+    from homeassistant.components import tts
+    from homeassistant.components.tts.media_source import generate_media_source_id
+    from homeassistant.helpers import entity_registry as er_mod
+
+    registry = er_mod.async_get(hass)
+    tts_entity_id = next(
+        e.entity_id
+        for e in registry.entities.values()
+        if e.domain == "tts" and e.config_entry_id == mock_config_entry.entry_id
+    )
+
+    async def _boom(*args: Any, **kwargs: Any) -> bytes:
+        raise XAIVoiceError(
+            f"xAI TTS failed (502): {SENTINEL_VOICE}",
+            status=502,
+        )
+
+    async def _boom_stream(*args: Any, **kwargs: Any) -> AsyncGenerator[bytes]:
+        text_parts = kwargs.get("text_parts")
+        if text_parts is not None:
+            async for _ in text_parts:
+                pass
+        raise XAIVoiceError(
+            f"xAI TTS stream error: {SENTINEL_VOICE}",
+            status=502,
+        )
+        yield b""  # pragma: no cover
+
+    monkeypatch.setattr(tts_mod, "async_get_clientsession", lambda _hass: MagicMock())
+    monkeypatch.setattr(tts_mod, "async_tts", _boom)
+    monkeypatch.setattr(tts_mod, "async_tts_stream", _boom_stream)
+
+    spoken = f"Say {SENTINEL_USER}"
+    media_id = generate_media_source_id(
+        hass,
+        message=spoken,
+        engine=tts_entity_id,
+        language="en",
+        options={ATTR_VOICE: "eve"},
+        cache=False,
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(HomeAssistantError) as excinfo:
+            await tts.async_get_media_source_audio(hass, media_id)
+        await hass.async_block_till_done()
+
+    assert SENTINEL_VOICE not in str(excinfo.value)
+    assert "XAIVoiceError" in str(excinfo.value)
+    # HA core logs "Error getting audio for …: %s" / "Error streaming tts: %s"
+    # with str(exception) — that must stay metadata-only.
+    ha_tts_errors = [
+        _formatted_log_record(record)
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+        and (
+            "Error getting audio" in record.getMessage()
+            or "Error streaming tts" in record.getMessage()
+            or "xAI TTS" in record.getMessage()
+        )
+    ]
+    assert ha_tts_errors, "expected HA TTS and/or integration error logs"
+    _assert_absent_at_info_or_above(caplog, SENTINEL_VOICE)
+    # Spoken text may appear truncated in HA's own unary log (first 32 chars);
+    # only assert the xAI response sentinel never appears.
     assert SENTINEL_VOICE in _debug_text(caplog)
 
 
@@ -524,6 +603,64 @@ async def test_ai_task_evaluate_invalid_json_does_not_log_model_output(
     assert "response_chars=" in warning_plus
     _assert_absent_at_info_or_above(caplog, SENTINEL_MODEL)
     assert SENTINEL_MODEL in _debug_text(caplog)
+
+
+async def test_service_call_error_message_is_metadata_only(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Service/script path raises metadata-only HomeAssistantError (#91 SF1)."""
+    import openai
+    from homeassistant.helpers.script import Script
+
+    from custom_components.grok_conversation.const import SERVICE_ASK
+
+    mock_openai_client.chat.completions.create = AsyncMock(
+        side_effect=openai.APIError(
+            message=f"ask boom {SENTINEL_API}",
+            request=MagicMock(),
+            body={"error": {"message": SENTINEL_API}},
+        )
+    )
+
+    script = Script(
+        hass,
+        [
+            {
+                "action": f"{DOMAIN}.{SERVICE_ASK}",
+                "data": {
+                    "config_entry": mock_config_entry.entry_id,
+                    "instructions": "Be brief",
+                    "input_data": f"Ask about {SENTINEL_USER}",
+                },
+                "response_variable": "ask_result",
+            }
+        ],
+        "privacy ask",
+        DOMAIN,
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(HomeAssistantError) as excinfo:
+            await script.async_run(context=Context())
+        await hass.async_block_till_done()
+
+    assert "Error in ask service" in str(excinfo.value)
+    assert "APIError" in str(excinfo.value)
+    assert SENTINEL_API not in str(excinfo.value)
+    # Script runner logs "Error executing script …: %s" with str(exception).
+    script_errors = [
+        _formatted_log_record(record)
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+        and "Error executing script" in record.getMessage()
+    ]
+    assert script_errors
+    _assert_absent_at_info_or_above(caplog, SENTINEL_API, SENTINEL_USER)
+    assert SENTINEL_API in _debug_text(caplog)
 
 
 async def test_custom_tool_exception_does_not_log_tool_args(

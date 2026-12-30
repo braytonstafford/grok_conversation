@@ -50,6 +50,7 @@ from .api_helpers import (
     is_xai_auth_error,
     search_filters_from_options,
 )
+from .log_privacy import format_ha_error
 from .config_flow import (
     RECOMMENDED_CONVERSATION_OPTIONS,
     api_key_unique_id,
@@ -512,24 +513,37 @@ def build_image_generate_kwargs(call_data: dict[str, Any], model: str) -> dict[s
             aspect_ratio = mapped
             _warn_deprecated_image_field(
                 "size",
-                "generate_image field 'size' is deprecated; mapped "
-                f"'{size}' → aspect_ratio '{mapped}'. "
-                "It will be removed in a future release.",
+                "generate_image field 'size' is deprecated; mapped to "
+                "aspect_ratio. It will be removed in a future release.",
+            )
+            LOGGER.debug(
+                "generate_image deprecated size mapped: %r → aspect_ratio %r",
+                size,
+                mapped,
             )
         else:
             _warn_deprecated_image_field(
                 "size",
                 "generate_image field 'size' is deprecated and ignored "
-                f"(aspect_ratio already set to '{aspect_ratio}'). "
-                "It will be removed in a future release.",
+                "(aspect_ratio already set). It will be removed in a future "
+                "release.",
+            )
+            LOGGER.debug(
+                "generate_image deprecated size ignored: %r "
+                "(aspect_ratio already %r)",
+                size,
+                aspect_ratio,
             )
 
     if quality is not None and quality not in IMAGE_QUALITY_DOCUMENTED:
         _warn_deprecated_image_field(
             "quality",
-            "generate_image field 'quality' value "
-            f"'{quality}' is deprecated and ignored (use low|medium|auto for "
-            "grok-imagine-image-2.0). It will be removed in a future release.",
+            "generate_image field 'quality' has a deprecated value and is "
+            "ignored (use low|medium|auto for grok-imagine-image-2.0). "
+            "It will be removed in a future release.",
+        )
+        LOGGER.debug(
+            "generate_image deprecated quality value ignored: %r", quality
         )
         quality = None
 
@@ -639,7 +653,12 @@ def encode_file(file_path: str) -> tuple[str, str]:
         with open(file_path, "rb") as image_file:
             return (mime_type, base64.b64encode(image_file.read()).decode("utf-8"))
     except (OSError, IOError) as err:
-        raise HomeAssistantError(f"Error reading file {file_path}: {err}") from err
+        LOGGER.debug(
+            "Error reading file %s detail: %s", file_path, err, exc_info=True
+        )
+        raise HomeAssistantError(
+            format_ha_error(f"Error reading file {Path(file_path).name}", err)
+        ) from err
 
 
 def _validate_config_entry(hass: HomeAssistant, entry_id: str) -> OpenAIConfigEntry:
@@ -782,7 +801,12 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 reference_images=reference_images or None,
             )
         except openai.OpenAIError as err:
-            raise HomeAssistantError(f"Error generating image: {err}") from err
+            LOGGER.debug(
+                "Error generating image detail: %s", err, exc_info=True
+            )
+            raise HomeAssistantError(
+                format_ha_error("Error generating image", err)
+            ) from err
 
         result = format_images_response(
             response, model=model, response_format=response_format
@@ -899,7 +923,12 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 text = response.choices[0].message.content or ""
                 p_tok, c_tok, cached_tok = extract_usage(response)
         except openai.OpenAIError as err:
-            raise HomeAssistantError(f"Error generating content: {err}") from err
+            LOGGER.debug(
+                "Error generating content detail: %s", err, exc_info=True
+            )
+            raise HomeAssistantError(
+                format_ha_error("Error generating content", err)
+            ) from err
 
         await _record_usage(
             hass,
@@ -972,7 +1001,10 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 text = response.choices[0].message.content or ""
                 p_tok, c_tok, cached_tok = extract_usage(response)
         except openai.OpenAIError as err:
-            raise HomeAssistantError(f"Error in ask service: {err}") from err
+            LOGGER.debug("Error in ask service detail: %s", err, exc_info=True)
+            raise HomeAssistantError(
+                format_ha_error("Error in ask service", err)
+            ) from err
 
         await _record_usage(
             hass,
@@ -1062,7 +1094,12 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             text = response.choices[0].message.content or ""
             p_tok, c_tok, cached_tok = extract_usage(response)
         except openai.OpenAIError as err:
-            raise HomeAssistantError(f"Error analyzing photo: {err}") from err
+            LOGGER.debug(
+                "Error analyzing photo detail: %s", err, exc_info=True
+            )
+            raise HomeAssistantError(
+                format_ha_error("Error analyzing photo", err)
+            ) from err
 
         await _record_usage(
             hass,
@@ -1132,7 +1169,12 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 "Home Assistant chat log history is managed by the conversation integration."
             )
         except Exception as err:  # noqa: BLE001
-            raise HomeAssistantError(f"Failed to clear memory: {err}") from err
+            LOGGER.debug(
+                "Failed to clear memory detail: %s", err, exc_info=True
+            )
+            raise HomeAssistantError(
+                format_ha_error("Failed to clear memory", err)
+            ) from err
         return {"status": "ok", **cleared}
 
     async def reset_stats(call: ServiceCall) -> ServiceResponse:
@@ -1234,7 +1276,12 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 text = response.choices[0].message.content or ""
                 p_tok, c_tok, cached_tok = extract_usage(response)
         except openai.OpenAIError as err:
-            raise HomeAssistantError(f"Error generating home briefing: {err}") from err
+            LOGGER.debug(
+                "Error generating home briefing detail: %s", err, exc_info=True
+            )
+            raise HomeAssistantError(
+                format_ha_error("Error generating home briefing", err)
+            ) from err
 
         await _record_usage(
             hass,

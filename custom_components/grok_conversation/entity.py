@@ -97,7 +97,7 @@ from .const import (
     RETIRED_VISION_MODELS,
     remap_retired_chat_model,
 )
-from .log_privacy import exception_log_meta
+from .log_privacy import exception_log_meta, format_ha_error
 from .exceptions import TokenLengthExceededError
 from .response_memory import (
     ResponseMemoryStore,
@@ -1880,13 +1880,23 @@ class GrokBaseLLMEntity(Entity):
                     "Rate limited or insufficient funds"
                 ) from last_error
             if blocked_after_actions:
+                LOGGER.debug(
+                    "Error talking to xAI after device actions detail: %s",
+                    last_error,
+                    exc_info=True,
+                )
                 raise HomeAssistantError(
-                    "Error talking to xAI after one or more device actions "
-                    "may already have run — check those devices before "
-                    f"retrying: {last_error}"
+                    format_ha_error(
+                        "Error talking to xAI after one or more device actions "
+                        "may already have run — check those devices before retrying",
+                        last_error,
+                    )
                 ) from last_error
+            LOGGER.debug(
+                "Error talking to xAI detail: %s", last_error, exc_info=True
+            )
             raise HomeAssistantError(
-                f"Error talking to xAI: {last_error}"
+                format_ha_error("Error talking to xAI", last_error)
             ) from last_error
         finally:
             await async_delete_uploaded_files(client, uploaded_file_ids)

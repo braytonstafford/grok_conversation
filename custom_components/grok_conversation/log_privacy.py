@@ -1,9 +1,13 @@
 """Helpers that keep sensitive payloads out of WARNING+ logs.
 
-At INFO and above, log only exception class, HTTP status, and request id.
-Full exception text (which may include model output, tool content, prompts,
-or voice/transcript payloads) belongs on DEBUG only — and only with
+At INFO and above, log only exception class, HTTP status / WS close code, and
+request id. Full exception text (which may include model output, tool content,
+prompts, or voice/transcript payloads) belongs on DEBUG only — and only with
 ``exc_info`` when the traceback itself is useful.
+
+Home Assistant core often logs ``str(exception)`` at ERROR when an integration
+raises (TTS manager, script runner). Raised ``HomeAssistantError`` messages
+that can reach those paths must therefore also be metadata-only.
 """
 
 from __future__ import annotations
@@ -19,10 +23,20 @@ def exception_log_meta(err: BaseException) -> str:
         status = getattr(err, "status", None)
     if status is not None:
         parts.append(f"status={status}")
+    close_code = getattr(err, "close_code", None)
+    if close_code is None:
+        close_code = getattr(err, "ws_close_code", None)
+    if close_code is not None:
+        parts.append(f"close_code={close_code}")
     request_id = getattr(err, "request_id", None)
     if request_id:
         parts.append(f"request_id={request_id}")
     return " ".join(parts)
+
+
+def format_ha_error(prefix: str, err: BaseException) -> str:
+    """Metadata-only message for ``HomeAssistantError`` HA may log at ERROR."""
+    return f"{prefix}: {exception_log_meta(err)}"
 
 
 def log_exception_at(

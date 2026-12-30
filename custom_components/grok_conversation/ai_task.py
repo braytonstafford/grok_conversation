@@ -31,7 +31,7 @@ from .const import (
     RECOMMENDED_IMAGE_GENERATION_MODEL,
 )
 from .entity import GrokBaseLLMEntity
-from .log_privacy import exception_log_meta, log_exception_at
+from .log_privacy import exception_log_meta, format_ha_error, log_exception_at
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigSubentry
@@ -407,7 +407,9 @@ class GrokAITaskEntity(ai_task.AITaskEntity, GrokBaseLLMEntity):
                 err,
                 exc_info=True,
             )
-            raise HomeAssistantError(f"Error talking to xAI: {err}") from err
+            raise HomeAssistantError(
+                format_ha_error("Error talking to xAI", err)
+            ) from err
 
         if not isinstance(chat_log.content[-1], conversation.AssistantContent):
             raise HomeAssistantError(
@@ -497,7 +499,10 @@ class GrokAITaskEntity(ai_task.AITaskEntity, GrokBaseLLMEntity):
                 reference_images=reference_images,
             )
         except openai.OpenAIError as err:
-            raise HomeAssistantError(f"Error generating image: {err}") from err
+            LOGGER.debug("AI Task generate_image detail: %s", err, exc_info=True)
+            raise HomeAssistantError(
+                format_ha_error("Error generating image", err)
+            ) from err
 
         formatted = format_images_response(
             response, model=model, response_format="b64_json"
@@ -599,7 +604,9 @@ class GrokAITaskEntity(ai_task.AITaskEntity, GrokBaseLLMEntity):
                 err,
                 exc_info=True,
             )
-            raise HomeAssistantError(f"Error talking to xAI: {err}") from err
+            raise HomeAssistantError(
+                format_ha_error("Error talking to xAI", err)
+            ) from err
 
         try:
             data = json_loads(text)
