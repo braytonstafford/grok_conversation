@@ -879,6 +879,7 @@ def _expand_entity_id_attributes(
     entity_ids: set[str],
     *,
     leave_domains: frozenset[str] = frozenset(),
+    fail_missing: bool = False,
 ) -> set[str]:
     """Recursively expand helper/legacy/YAML groups via ``entity_id``.
 
@@ -887,7 +888,10 @@ def _expand_entity_id_attributes(
     ``leave_domains`` (typically ``scene``) stay as leaf targets. Known
     groups whose members cannot be read fail closed. Any other entity that
     exposes an ``entity_id`` member list fails closed (never treated as a
-    silent leaf). Cycles fail closed.
+    silent leaf). When ``fail_missing`` is set (exclude expansion), entities
+    with no state that are not known groups also fail closed — so an
+    unloaded YAML group listed in ``target.exclude`` cannot be ignored.
+    Cycles fail closed.
     """
     result: set[str] = set()
     visiting: set[str] = set()
@@ -915,6 +919,12 @@ def _expand_entity_id_attributes(
             nested = _entity_id_attr_members(hass, entity_id)
             if nested is not None:
                 _deny_unknown_aggregate(entity_id)
+            elif fail_missing and hass.states.get(entity_id) is None:
+                raise HomeAssistantError(
+                    f"Excluded entity '{entity_id}' has no state "
+                    "(possibly an unloaded group); refusing to continue so "
+                    "its members cannot be acted on through another target."
+                )
             result.add(entity_id)
         visiting.remove(entity_id)
         done.add(entity_id)
@@ -1019,7 +1029,9 @@ def _resolve_target_entity_ids(
     When exclusions are present, helper groups (light/switch/cover/…) and
     old-style groups are expanded via their ``entity_id`` attribute so excluded
     members cannot be reached indirectly; scenes that still control an excluded
-    member (including via nested groups) are denied.
+    member (including via nested groups) are denied. Excluded scenes themselves
+    are kept as leaves (so other scene targets can still run). An excluded
+    entity with no state (e.g. an unloaded YAML group) fails closed.
     """
     combined = _merge_target_selectors(target, data)
     exclude_cfg = combined.pop(CONF_EXCLUDE, None)
@@ -1031,6 +1043,8 @@ def _resolve_target_entity_ids(
                 _extract_selector_entity_ids(
                     hass, exclude_cfg, expand_group=True
                 ),
+                leave_domains=frozenset({"scene"}),
+                fail_missing=True,
             )
             if exclude_cfg
             else set()
@@ -1044,10 +1058,14 @@ def _resolve_target_entity_ids(
     if exclude_cfg:
         # Resolve exclude selectors (area/device/label/floor/entity), then
         # recursively expand helper/old-style groups so excluding a group or a
-        # label that matches a group removes its members.
+        # label that matches a group removes its members. Keep scenes as leaves
+        # so excluding one scene does not deny the whole call. Fail closed when
+        # an excluded id has no state (unloaded YAML group).
         excluded = _expand_entity_id_attributes(
             hass,
             _extract_selector_entity_ids(hass, exclude_cfg, expand_group=True),
+            leave_domains=frozenset({"scene"}),
+            fail_missing=True,
         )
         entity_ids -= excluded
         # Expand remaining helper groups into members; keep scenes as leaves

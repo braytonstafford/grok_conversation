@@ -2138,3 +2138,161 @@ async def test_yaml_group_no_unique_id_via_area_and_scene_apply(
     except HomeAssistantError as err:
         assert "excluded" in str(err).lower()
     assert apply_called is False
+
+
+async def test_issue93_exclude_scene_removes_only_that_scene(
+    hass: HomeAssistant,
+) -> None:
+    """AC-1: excluding a scene drops it instead of denying the whole call."""
+    for eid in ("light.a", "light.b", "light.c", "light.d"):
+        hass.states.async_set(eid, "off")
+        async_expose_entity(hass, "conversation", eid, True)
+    hass.states.async_set(
+        "scene.s", "scening", {"entity_id": ["light.a", "light.b"]}
+    )
+    hass.states.async_set(
+        "scene.other", "scening", {"entity_id": ["light.c", "light.d"]}
+    )
+    async_expose_entity(hass, "conversation", "scene.s", True)
+    async_expose_entity(hass, "conversation", "scene.other", True)
+
+    yaml_text = """
+- name: activate_other_scene
+  description: exclude one scene among two
+  parameters:
+    type: object
+    properties: {}
+  action:
+    type: service
+    service: scene.turn_on
+    target:
+      entity_id:
+        - scene.s
+        - scene.other
+      exclude:
+        entity_id: scene.s
+"""
+    tool = build_custom_tools(yaml_text)[0]
+    api = _mock_llm_api(hass, tool)
+    calls: list[Any] = []
+
+    async def _capture(call):
+        calls.append(call)
+
+    hass.services.async_register("scene", "turn_on", _capture)
+    await tool.async_call(
+        hass,
+        llm.ToolInput(tool_name="activate_other_scene", tool_args={}),
+        api.llm_context,
+    )
+    assert len(calls) == 1
+    targeted = _entity_ids_from_call(calls[0])
+    assert targeted == {"scene.other"}
+    assert "scene.s" not in targeted
+
+
+async def test_issue93_exclude_scene_still_never_acts_on_excluded_entity(
+    hass: HomeAssistant,
+) -> None:
+    """AC-1: excluding a scene never activates that scene entity."""
+    for eid in ("light.a", "light.b"):
+        hass.states.async_set(eid, "off")
+        async_expose_entity(hass, "conversation", eid, True)
+    hass.states.async_set(
+        "scene.only", "scening", {"entity_id": ["light.a", "light.b"]}
+    )
+    async_expose_entity(hass, "conversation", "scene.only", True)
+
+    yaml_text = """
+- name: exclude_only_scene
+  description: exclude the only scene target
+  parameters:
+    type: object
+    properties: {}
+  action:
+    type: service
+    service: scene.turn_on
+    target:
+      entity_id: scene.only
+      exclude:
+        entity_id: scene.only
+"""
+    tool = build_custom_tools(yaml_text)[0]
+    api = _mock_llm_api(hass, tool)
+    called = False
+
+    async def _capture(_call):
+        nonlocal called
+        called = True
+
+    hass.services.async_register("scene", "turn_on", _capture)
+    try:
+        await tool.async_call(
+            hass,
+            llm.ToolInput(tool_name="exclude_only_scene", tool_args={}),
+            api.llm_context,
+        )
+        raise AssertionError("expected empty-target denial after excluding scene")
+    except HomeAssistantError as err:
+        assert "no entities matched" in str(err).lower() or "exposed" in str(
+            err
+        ).lower()
+    assert called is False
+
+
+async def test_issue93_exclude_unloaded_yaml_group_fails_closed(
+    hass: HomeAssistant,
+) -> None:
+    """AC-2: excluding an unloaded YAML group (no source/members) fails closed."""
+    from homeassistant.helpers import entity_registry as er
+    from homeassistant.helpers.entity import entity_sources
+
+    for eid in ("light.a", "light.b", "light.c"):
+        hass.states.async_set(eid, "off")
+        async_expose_entity(hass, "conversation", eid, True)
+
+    # Unregistered YAML group id with no state, no entity_sources, no members.
+    group_id = "light.inner"
+    assert er.async_get(hass).async_get(group_id) is None
+    assert hass.states.get(group_id) is None
+    assert entity_sources(hass).get(group_id) is None
+
+    yaml_text = f"""
+- name: all_but_unloaded_yaml_group
+  description: exclude unloaded YAML group
+  parameters:
+    type: object
+    properties: {{}}
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      entity_id:
+        - light.a
+        - light.b
+        - light.c
+      exclude:
+        entity_id: {group_id}
+"""
+    tool = build_custom_tools(yaml_text)[0]
+    api = _mock_llm_api(hass, tool)
+    called = False
+
+    async def _capture(_call):
+        nonlocal called
+        called = True
+
+    hass.services.async_register("light", "turn_on", _capture)
+    try:
+        await tool.async_call(
+            hass,
+            llm.ToolInput(tool_name="all_but_unloaded_yaml_group", tool_args={}),
+            api.llm_context,
+        )
+        raise AssertionError(
+            "expected fail-closed for unloaded YAML group in exclude"
+        )
+    except HomeAssistantError as err:
+        msg = str(err).lower()
+        assert group_id in msg or "no state" in msg or "unloaded" in msg
+    assert called is False
