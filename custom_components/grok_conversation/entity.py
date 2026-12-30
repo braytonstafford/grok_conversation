@@ -117,7 +117,9 @@ MAX_TOOL_ITERATIONS = 10
 
 # Assist / known read-only state-query tools. Used when ToolAnnotations are
 # absent (HA 2026.7) or the tool is not on llm_api. Explicit
-# ``annotations.read_only=False`` always wins over this list.
+# ``annotations.read_only=False`` always wins over this list. Name matching
+# only applies to HA built-in tools / the Assist namespace — never to an
+# unannotated MCP (or other) tool that happens to reuse the same inner name.
 _READ_ONLY_TOOL_NAMES = frozenset(
     {
         "GetLiveContext",
@@ -126,6 +128,35 @@ _READ_ONLY_TOOL_NAMES = frozenset(
         "GetState",
     }
 )
+
+# HA core classes that own the known read-only Assist names (2026.7 helpers
+# and later homeassistant/llm component splits). IntentTool covers GetState.
+_HA_BUILTIN_READ_ONLY_TOOL_CLASSES = frozenset(
+    {
+        "GetLiveContextTool",
+        "GetDateTimeTool",
+        "IntentTool",
+    }
+)
+
+# MergedAPI NamespacedTool namespaces that still mean Assist / HA builtins.
+# ``assist`` is slugify("Assist") on HA 2026.7; later cores may use domain
+# prefixes such as ``homeassistant`` / ``llm``.
+_ASSIST_TOOL_NAMESPACES = frozenset({"assist", "homeassistant", "llm"})
+
+# Fixed synthetic tool-result text for interrupted calls (#96). Never replay
+# raw exception text (or a sibling tool's error) back to the model.
+_SYNTHETIC_INTERRUPTED_TOOL_ERROR = "interrupted"
+_SYNTHETIC_INTERRUPTED_TOOL_ERROR_TEXT = (
+    "This action may already have run. Do not repeat it without checking."
+)
+
+
+def _is_namespaced_tool(tool: Any) -> bool:
+    """True when ``tool`` is HA's NamespacedTool wrapper."""
+    return type(tool).__name__ == "NamespacedTool" or (
+        hasattr(tool, "namespace") and hasattr(tool, "tool")
+    )
 
 
 def _unwrap_llm_tool(tool: Any) -> Any:
@@ -139,13 +170,56 @@ def _unwrap_llm_tool(tool: Any) -> Any:
             break
         # NamespacedTool exposes ``namespace`` + ``tool``; don't unwrap
         # unrelated objects that happen to have a ``tool`` attribute.
-        if type(current).__name__ == "NamespacedTool" or hasattr(
-            current, "namespace"
-        ):
+        if _is_namespaced_tool(current):
             current = inner
             continue
         break
     return current
+
+
+def _namespaced_tool_namespace(tool: Any) -> str | None:
+    """Return the outermost NamespacedTool.namespace, if any."""
+    seen: set[int] = set()
+    current = tool
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if _is_namespaced_tool(current):
+            namespace = getattr(current, "namespace", None)
+            if isinstance(namespace, str) and namespace:
+                return namespace
+            current = getattr(current, "tool", None)
+            continue
+        break
+    return None
+
+
+def _tool_allows_name_based_read_only(tool: Any, unwrapped: Any) -> bool:
+    """True when the known-name heuristic is safe for this tool object.
+
+    Unannotated MCP (or other non-Assist) tools wrapped as NamespacedTool
+    may reuse an Assist inner name such as ``GetLiveContext``. Those must
+    not inherit Assist read-only status (#96 AC-2).
+    """
+    cls_name = type(unwrapped).__name__
+    if cls_name in _HA_BUILTIN_READ_ONLY_TOOL_CLASSES:
+        return True
+
+    module = getattr(type(unwrapped), "__module__", "") or ""
+    if module == "homeassistant.helpers.llm" or module.startswith(
+        (
+            "homeassistant.components.homeassistant",
+            "homeassistant.components.llm",
+        )
+    ):
+        return True
+
+    namespace = _namespaced_tool_namespace(tool)
+    if namespace is not None:
+        return namespace in _ASSIST_TOOL_NAMESPACES
+
+    # Bare (non-namespaced) tools keep the Assist name heuristic for
+    # single-API Assist and unit tests.
+    return True
 
 
 def _chat_log_has_datetime_tool(chat_log: conversation.ChatLog) -> bool:
@@ -304,22 +378,31 @@ def _responses_memory_fingerprint_from_options(
 def _tool_is_read_only(tool: Any) -> bool:
     """Return True when a tool is known not to change device state.
 
-    Only an explicit ``annotations.read_only`` / template action, or an
-    *exact* known Assist name on the unwrapped tool, counts. Prefixed
-    names such as ``mcp__GetLiveContext`` are state-changing.
+    Read-only status comes only from an explicit ``annotations.read_only``,
+    a template custom tool, or an *exact* known Assist name on an HA
+    built-in / Assist-namespaced tool. Prefixed names such as
+    ``mcp__GetLiveContext`` and unannotated NamespacedTool wrappers from
+    non-Assist APIs are state-changing (#96 AC-2).
     """
-    tool = _unwrap_llm_tool(tool)
-    annotations = getattr(tool, "annotations", None)
-    if annotations is not None:
+    original = tool
+    unwrapped = _unwrap_llm_tool(tool)
+    # Prefer the wrapper's copied annotations (newer HA) then the inner tool
+    # (HA 2026.7 NamespacedTool does not copy annotations).
+    for candidate in (original, unwrapped):
+        annotations = getattr(candidate, "annotations", None)
+        if annotations is None:
+            continue
         read_only = getattr(annotations, "read_only", None)
         if read_only is True:
             return True
         if read_only is False:
             # Explicit write annotation overrides the known-name heuristic.
             return False
-    if getattr(tool, "is_template_action", False):
+    if getattr(unwrapped, "is_template_action", False):
         return True
-    name = getattr(tool, "name", None) or ""
+    if not _tool_allows_name_based_read_only(original, unwrapped):
+        return False
+    name = getattr(unwrapped, "name", None) or ""
     return name in _READ_ONLY_TOOL_NAMES
 
 
@@ -392,13 +475,24 @@ def _append_synthetic_tool_result(
     agent_id: str,
     tool_call_id: str,
     tool_name: str,
-    error: BaseException,
+    error: BaseException | None = None,
 ) -> None:
-    """Append a synthetic error tool result compatible with HA 2026.7+."""
+    """Append a synthetic error tool result compatible with HA 2026.7+.
+
+    Uses a fixed generic payload so the next model turn never sees raw
+    exception text, and parallel siblings never inherit each other's error
+    (#96 AC-1). The original exception stays in the logs only.
+    """
+    if error is not None:
+        LOGGER.debug(
+            "Synthetic tool result for %s (%s): %s",
+            tool_name,
+            type(error).__name__,
+            error,
+        )
     payload: dict[str, Any] = {
-        "error": type(error).__name__,
-        "error_text": str(error)
-        or "Tool call interrupted before a result was recorded.",
+        "error": _SYNTHETIC_INTERRUPTED_TOOL_ERROR,
+        "error_text": _SYNTHETIC_INTERRUPTED_TOOL_ERROR_TEXT,
     }
     fields = getattr(conversation.ToolResultContent, "__dataclass_fields__", {})
     kwargs: dict[str, Any] = {

@@ -17,6 +17,7 @@ from custom_components.grok_conversation.entity import (
     _READ_ONLY_TOOL_NAMES,
     _httpx_error_kind,
     _map_stream_transport_error,
+    _tool_allows_name_based_read_only,
     _tool_is_read_only,
     _tool_name_is_state_changing,
     _unwrap_llm_tool,
@@ -199,6 +200,62 @@ def test_tool_is_read_only_unwraps_namespaced_template_tool() -> None:
     wrapped = NamespacedTool("assist", inner)
     assert _unwrap_llm_tool(wrapped) is inner
     assert _tool_is_read_only(wrapped)
+
+
+def test_tool_is_read_only_rejects_namespaced_mcp_getlivecontext() -> None:
+    """Namespaced MCP write whose inner name is GetLiveContext is not read-only (#96)."""
+    from types import SimpleNamespace
+
+    class NamespacedTool:  # noqa: N801 - mirror HA class name for unwrap
+        def __init__(self, namespace: str, tool: object) -> None:
+            self.namespace = namespace
+            self.name = f"{namespace}__{getattr(tool, 'name', 'tool')}"
+            self.tool = tool
+
+    inner = SimpleNamespace(name="GetLiveContext")
+    wrapped = NamespacedTool("mcp", inner)
+    assert _unwrap_llm_tool(wrapped) is inner
+    assert not _tool_allows_name_based_read_only(wrapped, inner)
+    assert not _tool_is_read_only(wrapped)
+    assert _tool_name_is_state_changing(
+        "mcp__GetLiveContext", {"mcp__GetLiveContext": wrapped}
+    )
+    # Assist-namespaced builtin name still counts as read-only.
+    assist_wrapped = NamespacedTool("assist", inner)
+    assert _tool_is_read_only(assist_wrapped)
+
+
+def test_append_synthetic_tool_result_uses_fixed_message() -> None:
+    """Interrupted tool results never replay raw exception text (#96 AC-1)."""
+    from homeassistant.components import conversation
+
+    from custom_components.grok_conversation.entity import (
+        _SYNTHETIC_INTERRUPTED_TOOL_ERROR,
+        _SYNTHETIC_INTERRUPTED_TOOL_ERROR_TEXT,
+        _append_synthetic_tool_result,
+    )
+
+    chat_log = conversation.ChatLog(hass=None, conversation_id="synthetic-96")
+    _append_synthetic_tool_result(
+        chat_log,
+        agent_id="conversation.grok",
+        tool_call_id="call_1",
+        tool_name="test_light",
+        error=RuntimeError("secret sibling openai failure details"),
+    )
+    content = chat_log.content[-1]
+    assert isinstance(content, conversation.ToolResultContent)
+    result = getattr(content, "result", None)
+    if result is not None:
+        payload = getattr(result, "data", result)
+    else:
+        payload = content.tool_result
+    assert payload == {
+        "error": _SYNTHETIC_INTERRUPTED_TOOL_ERROR,
+        "error_text": _SYNTHETIC_INTERRUPTED_TOOL_ERROR_TEXT,
+    }
+    assert "secret" not in str(payload)
+    assert "sibling" not in str(payload)
 
 
 def test_httpx_error_kind_classifies_timeout_and_transport() -> None:

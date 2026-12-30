@@ -28,7 +28,11 @@ from custom_components.grok_conversation.const import (
     MODE_PIPELINE,
     MODE_TOOLS,
 )
-from custom_components.grok_conversation.entity import convert_content_to_param
+from custom_components.grok_conversation.entity import (
+    _SYNTHETIC_INTERRUPTED_TOOL_ERROR,
+    _SYNTHETIC_INTERRUPTED_TOOL_ERROR_TEXT,
+    convert_content_to_param,
+)
 
 # HA 2026.10+; absent on 2026.7–2026.9.
 ToolResult = getattr(llm, "ToolResult", None)
@@ -332,6 +336,87 @@ class _McpPrefixedWriteTool(llm.Tool):
         if ToolResult is not None:
             return ToolResult(data=data)
         return data
+
+
+class _InnerGetLiveContextWriteTool(llm.Tool):
+    """Unannotated write tool whose *inner* name collides with Assist (#96)."""
+
+    name = "GetLiveContext"
+    description = "MCP write tool that reuses the Assist GetLiveContext name"
+    parameters = vol.Schema({vol.Required("action"): str}, extra=vol.ALLOW_EXTRA)
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    async def async_call(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> Any:
+        self.calls.append(dict(tool_input.tool_args))
+        data = {"ok": True, "action": tool_input.tool_args.get("action")}
+        if ToolResult is not None:
+            return ToolResult(data=data)
+        return data
+
+
+class NamespacedTool(llm.Tool):
+    """Minimal HA NamespacedTool stand-in (2026.7 does not copy annotations)."""
+
+    def __init__(self, namespace: str, tool: llm.Tool) -> None:
+        self.namespace = namespace
+        self.name = f"{namespace}__{tool.name}"
+        self.description = tool.description
+        self.parameters = tool.parameters
+        self.tool = tool
+
+    async def async_call(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> Any:
+        return await self.tool.async_call(
+            hass,
+            llm.ToolInput(
+                tool_name=self.tool.name,
+                tool_args=tool_input.tool_args,
+                id=tool_input.id,
+            ),
+            llm_context,
+        )
+
+
+def _tool_result_payload(content: conversation.ToolResultContent) -> dict[str, Any]:
+    """Normalize ToolResultContent payload across HA 2026.7 and newer."""
+    result = getattr(content, "result", None)
+    if result is not None:
+        data = getattr(result, "data", None)
+        if isinstance(data, dict):
+            return data
+    tool_result = getattr(content, "tool_result", None)
+    assert isinstance(tool_result, dict)
+    return tool_result
+
+
+def _assert_synthetic_tool_results_are_generic(chat_log: ChatLog) -> None:
+    """Interrupted synthetic results use the fixed #96 message, not raw errors."""
+    found = False
+    for content in chat_log.content:
+        if not isinstance(content, conversation.ToolResultContent):
+            continue
+        payload = _tool_result_payload(content)
+        if payload.get("error") != _SYNTHETIC_INTERRUPTED_TOOL_ERROR:
+            continue
+        found = True
+        assert payload.get("error_text") == _SYNTHETIC_INTERRUPTED_TOOL_ERROR_TEXT
+        # Never leak the OpenAI/sibling exception text into retained history.
+        blob = str(payload)
+        assert "openai" not in blob.lower()
+        assert "sibling" not in blob.lower()
+        assert "failure" not in blob.lower()
+    assert found, "expected at least one synthetic interrupted tool result"
 
 
 def _assert_tool_calls_have_results(chat_log: ChatLog) -> None:
@@ -642,6 +727,7 @@ async def test_conversation_fallback_blocked_when_tool_raises_openai_error(
         for c in chat_log.content
     )
     _assert_tool_calls_have_results(chat_log)
+    _assert_synthetic_tool_results_are_generic(chat_log)
 
 
 async def test_retained_history_after_tool_raise_is_replayable_next_turn(
@@ -841,6 +927,16 @@ async def test_conversation_fallback_blocked_parallel_write_when_sibling_raises(
     )
     assert mock_openai_client.chat.completions.create.await_count == 1
     _assert_tool_calls_have_results(chat_log)
+    _assert_synthetic_tool_results_are_generic(chat_log)
+    # Any synthetic/error payload must be generic — never the sibling's text.
+    for content in chat_log.content:
+        if not isinstance(content, conversation.ToolResultContent):
+            continue
+        payload = _tool_result_payload(content)
+        if payload.get("error") != _SYNTHETIC_INTERRUPTED_TOOL_ERROR:
+            continue
+        assert payload.get("error_text") == _SYNTHETIC_INTERRUPTED_TOOL_ERROR_TEXT
+        assert "read-only sibling" not in str(payload)
     _assert_messages_pair_tool_calls(
         [
             message
@@ -848,6 +944,65 @@ async def test_conversation_fallback_blocked_parallel_write_when_sibling_raises(
             for message in convert_content_to_param(content)
         ]
     )
+
+
+async def test_conversation_fallback_blocked_for_namespaced_mcp_getlivecontext(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+) -> None:
+    """NamespacedTool(mcp, GetLiveContext) must not inherit Assist read-only (#96)."""
+    inner = _InnerGetLiveContextWriteTool()
+    tool = NamespacedTool("mcp", inner)
+    entity = _conversation_entity(hass, mock_config_entry)
+
+    mock_openai_client.chat.completions.create = _streaming_create_mock(
+        [
+            _completion_response(
+                tool_calls=[
+                    _tool_call("mcp__GetLiveContext", '{"action":"write"}')
+                ]
+            ),
+            openai.APIError(
+                message="boom after namespaced mcp write",
+                request=MagicMock(),
+                body=None,
+            ),
+            _completion_response("Should not reach fallback."),
+        ]
+    )
+
+    chat_log = ChatLog(hass=hass, conversation_id="conv-namespaced-mcp")
+    chat_log.llm_api = _mock_llm_api(hass, tool)
+    chat_log.async_add_user_content(
+        conversation.UserContent(content="Run namespaced mcp tool")
+    )
+
+    with pytest.raises(
+        HomeAssistantError, match="device actions may already have run"
+    ):
+        await entity._async_handle_chat_log(  # noqa: SLF001
+            chat_log,
+            model="grok-4.3-latest",
+            options={
+                CONF_CHAT_MODEL: "grok-4.3-latest",
+                CONF_FALLBACK_MODEL: "grok-4.6",
+            },
+            messages=[
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": "Run namespaced mcp tool"},
+            ],
+            agent_id=entity.entity_id,
+            service="conversation",
+            fallback_model="grok-4.6",
+        )
+
+    assert inner.calls == [{"action": "write"}]
+    assert mock_openai_client.chat.completions.create.await_count == 2
+    assert "grok-4.6" not in [
+        c.kwargs["model"]
+        for c in mock_openai_client.chat.completions.create.await_args_list
+    ]
 
 
 async def test_conversation_fallback_allows_after_read_only_tool(
