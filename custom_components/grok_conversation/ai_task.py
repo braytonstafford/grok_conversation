@@ -241,9 +241,16 @@ def parse_evaluation_response(
                 criteria = question["criteria"]
                 choice = str(item["choice"])
                 if choice not in criteria:
+                    LOGGER.debug(
+                        "Grok evaluation choice for %s not in criteria "
+                        "(got %r; allowed %s)",
+                        question_id,
+                        choice,
+                        sorted(criteria),
+                    )
                     raise HomeAssistantError(
-                        f"Grok evaluation choice for {question_id} must be "
-                        f"one of {sorted(criteria)}; got {choice!r}"
+                        f"Grok evaluation choice for {question_id} was not "
+                        "among the criteria"
                     )
                 probs_raw = item["probabilities"]
                 if not isinstance(probs_raw, dict):
@@ -328,9 +335,18 @@ def parse_evaluation_response(
         except HomeAssistantError:
             raise
         except (KeyError, TypeError, ValueError) as err:
+            LOGGER.debug(
+                "Grok evaluation answer for %s malformed detail: %s",
+                question_id,
+                err,
+                exc_info=True,
+            )
             raise HomeAssistantError(
-                f"Grok evaluation answer for {question_id} is malformed: {err}"
-            ) from err
+                format_ha_error(
+                    f"Grok evaluation answer for {question_id} is malformed",
+                    err,
+                )
+            ) from None
     return answers
 
 
