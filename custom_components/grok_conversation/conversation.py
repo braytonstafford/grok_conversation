@@ -75,6 +75,7 @@ from .const import (
 from .custom_tools import (
     attach_custom_tools_to_chat_log,
     build_custom_tools,
+    filter_custom_tools_for_mode,
 )
 from .entity import (
     GrokBaseLLMEntity,
@@ -136,18 +137,20 @@ class OpenAIConversationEntity(
     def _update_control_feature(self) -> None:
         options = self._llm_options()
         mode = options.get(CONF_INTERACTION_MODE, RECOMMENDED_INTERACTION_MODE)
+        # Chat-only never advertises CONTROL: Assist tools are off and
+        # device-controlling custom tools are filtered out at attach time.
+        if mode == MODE_CHAT_ONLY:
+            self._attr_supported_features = conversation.ConversationEntityFeature(0)
+            return
         has_custom_tools = bool(
             str(options.get(CONF_CUSTOM_TOOLS, RECOMMENDED_CUSTOM_TOOLS) or "").strip()
         )
         # Custom YAML tools alone are enough to advertise CONTROL (they can call
-        # services). Chat-only without custom tools stays non-CONTROL.
+        # services) in tools/pipeline modes.
         if has_custom_tools:
             self._attr_supported_features = (
                 conversation.ConversationEntityFeature.CONTROL
             )
-            return
-        if mode == MODE_CHAT_ONLY:
-            self._attr_supported_features = conversation.ConversationEntityFeature(0)
             return
         llm_hass_api = options.get(CONF_LLM_HASS_API)
         if not llm_hass_api:
@@ -501,9 +504,13 @@ class OpenAIConversationEntity(
             return err.as_conversation_result()
 
         # Opt-in custom YAML tools sit beside Assist tools on the same llm_api
-        # so streaming / search / CI / response memory all see them.
-        custom_tools = build_custom_tools(
-            options.get(CONF_CUSTOM_TOOLS, RECOMMENDED_CUSTOM_TOOLS)
+        # so streaming / search / CI / response memory all see them. Chat-only
+        # keeps template (read-only) tools but drops service/script tools.
+        custom_tools = filter_custom_tools_for_mode(
+            build_custom_tools(
+                options.get(CONF_CUSTOM_TOOLS, RECOMMENDED_CUSTOM_TOOLS)
+            ),
+            mode,
         )
         if custom_tools:
             attach_custom_tools_to_chat_log(

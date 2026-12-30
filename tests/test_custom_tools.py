@@ -25,12 +25,15 @@ from custom_components.grok_conversation.const import (
     CONF_RECOMMENDED,
     CONF_RESPONSE_MEMORY,
     DOMAIN,
+    MODE_CHAT_ONLY,
+    MODE_TOOLS,
     RECOMMENDED_CHAT_MODEL,
 )
 from custom_components.grok_conversation.custom_tools import (
     CustomToolsValidationError,
     attach_custom_tools_to_chat_log,
     build_custom_tools,
+    filter_custom_tools_for_mode,
     parse_custom_tools_yaml,
     validate_custom_tools_option,
 )
@@ -835,3 +838,253 @@ async def test_config_flow_rejects_invalid_custom_tools(
 
     assert result["type"] == FlowResultType.FORM
     assert result.get("errors", {}).get(CONF_CUSTOM_TOOLS) == "custom_tools_yaml"
+
+
+# ---------------------------------------------------------------------------
+# Issue #80 acceptance criteria
+# ---------------------------------------------------------------------------
+
+SCHEMA_CONSTRAINTS_YAML = """
+- name: set_porch_brightness
+  description: Set porch light brightness with constraints
+  parameters:
+    type: object
+    additionalProperties: false
+    properties:
+      brightness:
+        type: integer
+        minimum: 1
+        maximum: 255
+      mode:
+        type: string
+        enum: ["on", "off"]
+      label:
+        type: string
+        minLength: 2
+        maxLength: 8
+        pattern: "^[a-z]+$"
+    required: [brightness]
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      entity_id: light.porch
+    data:
+      brightness: "{{ brightness }}"
+"""
+
+
+async def test_ac1_schema_constraints_reject_before_service_call(
+    hass: HomeAssistant,
+) -> None:
+    """AC-1: enum/min/max/length/pattern/additionalProperties → tool error, no call."""
+    hass.states.async_set("light.porch", "off")
+    async_expose_entity(hass, "conversation", "light.porch", True)
+    tool = build_custom_tools(SCHEMA_CONSTRAINTS_YAML)[0]
+    api = _mock_llm_api(hass, tool)
+    called = False
+
+    async def _capture(_call):
+        nonlocal called
+        called = True
+
+    hass.services.async_register("light", "turn_on", _capture)
+
+    cases: list[tuple[dict[str, Any], str]] = [
+        ({"brightness": 0}, ">= 1"),
+        ({"brightness": 256}, "<= 255"),
+        ({"brightness": 10, "mode": "dim"}, "one of"),
+        ({"brightness": 10, "label": "A"}, "at least 2"),
+        ({"brightness": 10, "label": "toolongname"}, "at most 8"),
+        ({"brightness": 10, "label": "Bad1"}, "match pattern"),
+        ({"brightness": 10, "extra": 1}, "unexpected argument"),
+    ]
+    for args, needle in cases:
+        called = False
+        try:
+            await tool.async_call(
+                hass,
+                llm.ToolInput(tool_name="set_porch_brightness", tool_args=args),
+                api.llm_context,
+            )
+            raise AssertionError(f"expected HomeAssistantError for {args}")
+        except HomeAssistantError as err:
+            assert needle.lower() in str(err).lower(), (args, err)
+        assert called is False, args
+
+    # Valid args still call the service.
+    await tool.async_call(
+        hass,
+        llm.ToolInput(
+            tool_name="set_porch_brightness",
+            tool_args={"brightness": 128, "mode": "on", "label": "porch"},
+        ),
+        api.llm_context,
+    )
+    assert called is True
+
+
+async def test_ac2_service_script_requires_exposure(hass: HomeAssistant) -> None:
+    """AC-2: ``service: script.x`` denies unexposed scripts like ``type: script``."""
+    hass.states.async_set("script.goodnight", "off")
+    async_expose_entity(hass, "conversation", "script.goodnight", False)
+
+    yaml_service = """
+- name: run_goodnight_svc
+  description: Run goodnight via service form
+  parameters:
+    type: object
+    properties: {}
+  action:
+    type: service
+    service: script.goodnight
+"""
+    yaml_script = """
+- name: run_goodnight_script
+  description: Run goodnight via script form
+  parameters:
+    type: object
+    properties: {}
+  action:
+    type: script
+    script: script.goodnight
+"""
+    called = False
+
+    async def _capture(_call):
+        nonlocal called
+        called = True
+
+    hass.services.async_register("script", "goodnight", _capture)
+
+    for yaml_text in (yaml_service, yaml_script):
+        called = False
+        tool = build_custom_tools(yaml_text)[0]
+        api = _mock_llm_api(hass, tool)
+        try:
+            await tool.async_call(
+                hass,
+                llm.ToolInput(tool_name=tool.name, tool_args={}),
+                api.llm_context,
+            )
+            raise AssertionError(f"expected deny for {tool.name}")
+        except HomeAssistantError as err:
+            assert "not exposed" in str(err).lower()
+            assert "script.goodnight" in str(err).lower()
+        assert called is False
+
+    # Exposed script proceeds for the service form.
+    async_expose_entity(hass, "conversation", "script.goodnight", True)
+    tool = build_custom_tools(yaml_service)[0]
+    api = _mock_llm_api(hass, tool)
+    await tool.async_call(
+        hass,
+        llm.ToolInput(tool_name=tool.name, tool_args={}),
+        api.llm_context,
+    )
+    assert called is True
+
+
+def _entity_ids_from_call(call: Any) -> set[str]:
+    """Normalize entity_id from a ServiceCall (target merged into data)."""
+    val = call.data.get("entity_id")
+    if val is None:
+        return set()
+    if isinstance(val, list):
+        return set(val)
+    return {val}
+
+
+async def test_ac3_target_exclude_and_combined_selectors(
+    hass: HomeAssistant,
+) -> None:
+    """AC-3: ``exclude`` is honored; colliding target/data selectors combine."""
+    from homeassistant.helpers import entity_registry as er
+
+    area = ar.async_get(hass).async_create("Kitchen")
+    registry = er.async_get(hass)
+    entity_ids: dict[str, str] = {}
+    for suffix in ("kitchen_a", "kitchen_b", "kitchen_c"):
+        entry = registry.async_get_or_create(
+            "light", "test", f"{suffix}_unique", suggested_object_id=suffix
+        )
+        registry.async_update_entity(entry.entity_id, area_id=area.id)
+        hass.states.async_set(entry.entity_id, "off")
+        async_expose_entity(hass, "conversation", entry.entity_id, True)
+        entity_ids[suffix] = entry.entity_id
+
+    light_a = entity_ids["kitchen_a"]
+    light_b = entity_ids["kitchen_b"]
+    light_c = entity_ids["kitchen_c"]
+
+    yaml_exclude = f"""
+- name: kitchen_except_b
+  description: Turn on kitchen lights except B
+  parameters:
+    type: object
+    properties: {{}}
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      area_id: {area.id}
+      exclude:
+        entity_id: {light_b}
+"""
+    tool = build_custom_tools(yaml_exclude)[0]
+    api = _mock_llm_api(hass, tool)
+    calls: list[Any] = []
+
+    async def _capture(call):
+        calls.append(call)
+
+    hass.services.async_register("light", "turn_on", _capture)
+    await tool.async_call(
+        hass,
+        llm.ToolInput(tool_name="kitchen_except_b", tool_args={}),
+        api.llm_context,
+    )
+    assert len(calls) == 1
+    targeted = _entity_ids_from_call(calls[0])
+    assert light_b not in targeted
+    assert targeted == {light_a, light_c}
+
+    # Combining target + data entity_id (no silent overwrite).
+    yaml_combine = f"""
+- name: two_lights
+  description: Combine selectors
+  parameters:
+    type: object
+    properties: {{}}
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      entity_id: {light_a}
+    data:
+      entity_id: {light_c}
+"""
+    calls.clear()
+    tool = build_custom_tools(yaml_combine)[0]
+    api = _mock_llm_api(hass, tool)
+    await tool.async_call(
+        hass,
+        llm.ToolInput(tool_name="two_lights", tool_args={}),
+        api.llm_context,
+    )
+    assert len(calls) == 1
+    assert _entity_ids_from_call(calls[0]) == {light_a, light_c}
+
+
+def test_ac4_chat_only_filters_device_controlling_tools() -> None:
+    """AC-4: chat-only keeps template tools and drops service/script tools."""
+    mixed = SERVICE_YAML + "\n" + TEMPLATE_YAML
+    tools = build_custom_tools(mixed)
+    assert {t.name for t in tools} == {"set_porch_brightness", "format_greeting"}
+
+    filtered = filter_custom_tools_for_mode(tools, MODE_CHAT_ONLY)
+    assert [t.name for t in filtered] == ["format_greeting"]
+    assert all(not t.controls_devices for t in filtered)
+
+    unchanged = filter_custom_tools_for_mode(tools, MODE_TOOLS)
+    assert [t.name for t in unchanged] == [t.name for t in tools]

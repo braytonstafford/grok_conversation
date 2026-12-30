@@ -72,7 +72,7 @@
             "fast_model": "Used when auto-routing detects a short/simple command. Default grok-4.3 (no separate fast model after the May 15 2026 retirement).",
             "fallback_model": "Tried automatically if the primary model errors. Default grok-4.3.",
             "prompt": "Instruct how the LLM should respond. This can be a template.",
-            "interaction_mode": "tools = direct HA tool calling; pipeline = try HA Assist first; chat_only = no device control.",
+            "interaction_mode": "tools = direct HA tool calling; pipeline = try HA Assist first; chat_only = no device control (Assist and service/script custom tools disabled; template custom tools still allowed).",
             "location_context": "e.g. Calgary, Alberta, Canada — always sent to live search for 'near me' / local queries.",
             "chat_model": "Main conversation model. Options come from GET /v1/models (image/voice models filtered out). You can also type a model id."
           }

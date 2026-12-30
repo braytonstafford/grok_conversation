@@ -32,6 +32,7 @@ from homeassistant.const import (
     ATTR_ENTITY_ID,
     ATTR_FLOOR_ID,
     ATTR_LABEL_ID,
+    CONF_EXCLUDE,
     ENTITY_MATCH_ALL,
 )
 from homeassistant.core import HomeAssistant, callback
@@ -177,11 +178,15 @@ _TARGET_KEYS = (
     ATTR_FLOOR_ID,
     ATTR_LABEL_ID,
 )
+# Selector keys plus the nested ``exclude`` block (HA target shape).
+_TARGET_AND_EXCLUDE_KEYS = (*_TARGET_KEYS, CONF_EXCLUDE)
 
 ACTION_SERVICE = "service"
 ACTION_SCRIPT = "script"
 ACTION_TEMPLATE = "template"
 _ALLOWED_ACTIONS = frozenset({ACTION_SERVICE, ACTION_SCRIPT, ACTION_TEMPLATE})
+# Service/script actions can control devices; template actions are read-only.
+_DEVICE_CONTROLLING_ACTIONS = frozenset({ACTION_SERVICE, ACTION_SCRIPT})
 
 
 class CustomToolsValidationError(ValueError):
@@ -483,6 +488,14 @@ def _reject_match_all_in_mapping(
             raise CustomToolsValidationError(
                 f"{prefix} ('{name}'): {err}",
             ) from err
+    exclude = mapping.get(CONF_EXCLUDE)
+    if isinstance(exclude, dict):
+        # Nested exclude uses the same selector keys; nesting exclude is invalid.
+        if CONF_EXCLUDE in exclude:
+            raise CustomToolsValidationError(
+                f"{prefix} ('{name}'): nested exclude blocks are not allowed.",
+            )
+        _reject_match_all_in_mapping(prefix, name, exclude)
 
 
 def _resolve_service(
@@ -551,10 +564,63 @@ def _reject_match_all(value: Any) -> None:
             _reject_match_all(item)
 
 
+def _as_selector_list(value: Any) -> list[Any]:
+    """Normalize a target selector value to a list."""
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return list(value)
+    return [value]
+
+
+def _combine_selector_values(existing: Any, new: Any) -> Any:
+    """Union selector values from target and data (never silently overwrite)."""
+    combined: list[Any] = []
+    seen: set[Any] = set()
+    for item in _as_selector_list(existing) + _as_selector_list(new):
+        marker: Any
+        try:
+            marker = item
+            if marker in seen:
+                continue
+            seen.add(marker)
+        except TypeError:
+            # Unhashable values — keep all (rare for HA target ids).
+            pass
+        combined.append(item)
+    if len(combined) == 1:
+        return combined[0]
+    return combined
+
+
+def _merge_exclude_blocks(
+    existing: dict[str, Any] | None, new: dict[str, Any]
+) -> dict[str, Any]:
+    """Combine exclude blocks from target and data by unioning selector keys."""
+    if not isinstance(new, dict):
+        raise HomeAssistantError("target.exclude must be a mapping.")
+    if CONF_EXCLUDE in new:
+        raise HomeAssistantError("Nested exclude blocks are not allowed.")
+    merged: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+    for key in _TARGET_KEYS:
+        if key not in new:
+            continue
+        _reject_match_all(new[key])
+        if key in merged:
+            merged[key] = _combine_selector_values(merged[key], new[key])
+        else:
+            merged[key] = new[key]
+    return merged
+
+
 def _merge_target_selectors(
     *sources: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Collect entity/device/area/floor/label selectors from target and data."""
+    """Collect entity/device/area/floor/label/exclude selectors from target and data.
+
+    Matching keys from target and data are combined (union), never silently
+    overwritten. ``exclude`` blocks are merged the same way.
+    """
     combined: dict[str, Any] = {}
     for source in sources:
         if not isinstance(source, dict):
@@ -563,21 +629,44 @@ def _merge_target_selectors(
             if key not in source:
                 continue
             _reject_match_all(source[key])
-            combined[key] = source[key]
+            if key in combined:
+                combined[key] = _combine_selector_values(combined[key], source[key])
+            else:
+                combined[key] = source[key]
+        if CONF_EXCLUDE in source and source[CONF_EXCLUDE] is not None:
+            exclude_val = source[CONF_EXCLUDE]
+            if not isinstance(exclude_val, dict):
+                raise HomeAssistantError("target.exclude must be a mapping.")
+            combined[CONF_EXCLUDE] = _merge_exclude_blocks(
+                combined.get(CONF_EXCLUDE), exclude_val
+            )
     return combined
 
 
 def _resolve_target_entity_ids(
     hass: HomeAssistant, *sources: dict[str, Any] | None
 ) -> set[str]:
-    """Expand area/device/label/floor/entity targets to concrete entity ids."""
+    """Expand area/device/label/floor/entity targets to concrete entity ids.
+
+    Applies ``exclude`` by resolving it separately and subtracting. Works on HA
+    versions that do not yet pass ``exclude`` through ``TargetSelection``.
+    """
     combined = _merge_target_selectors(*sources)
-    if not combined:
+    exclude_cfg = combined.pop(CONF_EXCLUDE, None)
+    include_keys = {key: combined[key] for key in _TARGET_KEYS if key in combined}
+    if not include_keys:
         return set()
     selected = async_extract_referenced_entity_ids(
-        hass, TargetSelection(combined), expand_group=True
+        hass, TargetSelection(include_keys), expand_group=True
     )
-    return set(selected.referenced) | set(selected.indirectly_referenced)
+    entity_ids = set(selected.referenced) | set(selected.indirectly_referenced)
+    if exclude_cfg:
+        # Groups in exclude are not expanded (matches HA target semantics).
+        excluded = async_extract_referenced_entity_ids(
+            hass, TargetSelection(exclude_cfg), expand_group=False
+        )
+        entity_ids -= set(excluded.referenced) | set(excluded.indirectly_referenced)
+    return entity_ids
 
 
 def _ensure_entities_exposed(
@@ -649,12 +738,88 @@ def _scene_controlled_entity_ids(
     return members
 
 
+def _is_numeric_value(value: Any) -> bool:
+    """True for int/float values that are not bool (bool is a subclass of int)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _validate_property_constraints(
+    key: str, prop: dict[str, Any], value: Any
+) -> None:
+    """Enforce enum / numeric / length / pattern / item-count constraints."""
+    if "enum" in prop:
+        enum_values = prop["enum"]
+        if isinstance(enum_values, list) and value not in enum_values:
+            raise HomeAssistantError(
+                f"Argument '{key}' must be one of {enum_values!r}."
+            )
+
+    if _is_numeric_value(value):
+        if "minimum" in prop and value < prop["minimum"]:
+            raise HomeAssistantError(
+                f"Argument '{key}' must be >= {prop['minimum']}."
+            )
+        if "maximum" in prop and value > prop["maximum"]:
+            raise HomeAssistantError(
+                f"Argument '{key}' must be <= {prop['maximum']}."
+            )
+        if "exclusiveMinimum" in prop and value <= prop["exclusiveMinimum"]:
+            raise HomeAssistantError(
+                f"Argument '{key}' must be > {prop['exclusiveMinimum']}."
+            )
+        if "exclusiveMaximum" in prop and value >= prop["exclusiveMaximum"]:
+            raise HomeAssistantError(
+                f"Argument '{key}' must be < {prop['exclusiveMaximum']}."
+            )
+
+    if isinstance(value, str):
+        if "minLength" in prop and len(value) < prop["minLength"]:
+            raise HomeAssistantError(
+                f"Argument '{key}' must be at least {prop['minLength']} "
+                "characters."
+            )
+        if "maxLength" in prop and len(value) > prop["maxLength"]:
+            raise HomeAssistantError(
+                f"Argument '{key}' must be at most {prop['maxLength']} "
+                "characters."
+            )
+        if "pattern" in prop:
+            pattern = prop["pattern"]
+            if not isinstance(pattern, str) or re.search(pattern, value) is None:
+                raise HomeAssistantError(
+                    f"Argument '{key}' must match pattern {pattern!r}."
+                )
+
+    if isinstance(value, list):
+        if "minItems" in prop and len(value) < prop["minItems"]:
+            raise HomeAssistantError(
+                f"Argument '{key}' must have at least {prop['minItems']} items."
+            )
+        if "maxItems" in prop and len(value) > prop["maxItems"]:
+            raise HomeAssistantError(
+                f"Argument '{key}' must have at most {prop['maxItems']} items."
+            )
+
+
 def _validate_tool_args(
     parameters: dict[str, Any], tool_args: dict[str, Any]
 ) -> None:
     """Lightweight JSON Schema object validation for tool arguments."""
     if not isinstance(tool_args, dict):
         raise HomeAssistantError("Tool arguments must be an object.")
+    properties = parameters.get("properties") or {}
+    if not isinstance(properties, dict):
+        properties = {}
+
+    # additionalProperties: false rejects undeclared keys (default allows them).
+    additional = parameters.get("additionalProperties", True)
+    if additional is False:
+        unexpected = [key for key in tool_args if key not in properties]
+        if unexpected:
+            raise HomeAssistantError(
+                "Unexpected argument(s): " + ", ".join(sorted(unexpected))
+            )
+
     required = parameters.get("required") or []
     if isinstance(required, list):
         missing = [key for key in required if key not in tool_args]
@@ -662,9 +827,7 @@ def _validate_tool_args(
             raise HomeAssistantError(
                 f"Missing required argument(s): {', '.join(missing)}"
             )
-    properties = parameters.get("properties") or {}
-    if not isinstance(properties, dict):
-        return
+
     type_map = {
         "string": str,
         "integer": int,
@@ -680,16 +843,19 @@ def _validate_tool_args(
         if not isinstance(prop, dict):
             continue
         expected = prop.get("type")
-        if expected in type_map and not isinstance(value, type_map[expected]):
-            if expected == "number" and isinstance(value, bool):
-                raise HomeAssistantError(f"Argument '{key}' must be a number.")
-            if expected == "integer" and isinstance(value, bool):
-                raise HomeAssistantError(f"Argument '{key}' must be an integer.")
-            if expected == "number" and isinstance(value, (int, float)):
-                continue
-            raise HomeAssistantError(
-                f"Argument '{key}' must be of type {expected}."
-            )
+        if expected in type_map:
+            # bool is a subclass of int — reject it for integer/number types.
+            if expected in ("integer", "number") and isinstance(value, bool):
+                raise HomeAssistantError(
+                    f"Argument '{key}' must be a "
+                    f"{'number' if expected == 'number' else 'integer'}."
+                )
+            if not isinstance(value, type_map[expected]):
+                raise HomeAssistantError(
+                    f"Argument '{key}' must be of type {expected}."
+                )
+
+        _validate_property_constraints(key, prop, value)
 
 
 def _tool_result(data: dict[str, Any]) -> Any:
@@ -699,8 +865,12 @@ def _tool_result(data: dict[str, Any]) -> Any:
 
 
 def _strip_target_keys(data: dict[str, Any]) -> dict[str, Any]:
-    """Remove target selector keys from service data (moved to target=)."""
-    return {key: value for key, value in data.items() if key not in _TARGET_KEYS}
+    """Remove target selector keys (and exclude) from service data."""
+    return {
+        key: value
+        for key, value in data.items()
+        if key not in _TARGET_AND_EXCLUDE_KEYS
+    }
 
 
 class CustomYamlTool(llm.Tool):
@@ -722,6 +892,16 @@ class CustomYamlTool(llm.Tool):
                 idempotent=False,
                 open_world=False,
             )
+
+    @property
+    def action_type(self) -> str:
+        """Return the action type (service, script, or template)."""
+        return str(self._action.get("type") or "")
+
+    @property
+    def controls_devices(self) -> bool:
+        """True when this tool can call Home Assistant services/scripts."""
+        return self.action_type in _DEVICE_CONTROLLING_ACTIONS
 
     async def async_call(
         self,
@@ -787,9 +967,15 @@ class CustomYamlTool(llm.Tool):
             raise HomeAssistantError("Rendered action.target must be a mapping.")
         target_dict = target if isinstance(target, dict) else {}
 
-        had_selectors = bool(_merge_target_selectors(target_dict, data))
+        merged_selectors = _merge_target_selectors(target_dict, data)
+        had_selectors = bool(
+            any(key in merged_selectors for key in _TARGET_KEYS)
+            or CONF_EXCLUDE in merged_selectors
+        )
         entity_ids = _resolve_target_entity_ids(hass, target_dict, data)
-        if action_type == ACTION_SCRIPT:
+        # Script exposure applies for both ``type: script`` and
+        # ``type: service`` with ``service: script.<name>``.
+        if domain == "script":
             entity_ids.add(f"script.{service}")
             had_selectors = True
 
@@ -799,7 +985,7 @@ class CustomYamlTool(llm.Tool):
         else:
             # No entity targeting — still blocked for most allowlisted services
             # that require a target; HA will validate. Script-without-entity is
-            # not reachable because ACTION_SCRIPT always adds the script entity.
+            # not reachable because script domain always adds the script entity.
             exposed = []
 
         # scene.turn_on applies member states; require every controlled entity
@@ -875,6 +1061,15 @@ def build_custom_tools(raw: str | None) -> list[CustomYamlTool]:
         LOGGER.warning("Ignoring invalid custom tools YAML: %s", err.message)
         return []
     return [CustomYamlTool(defn) for defn in definitions]
+
+
+def filter_custom_tools_for_mode(
+    tools: list[CustomYamlTool], interaction_mode: str | None
+) -> list[CustomYamlTool]:
+    """Drop device-controlling tools in chat-only mode; keep template tools."""
+    if interaction_mode != "chat_only":
+        return tools
+    return [tool for tool in tools if not tool.controls_devices]
 
 
 @callback

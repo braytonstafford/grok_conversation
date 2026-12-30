@@ -76,10 +76,12 @@ Opt-in per conversation subentry (**Configure → Server-side conversation memor
 
 Opt-in per conversation subentry (**Configure → Custom tools (YAML)**). Paste a YAML list of tools Grok can call **alongside** Assist tools. Leave empty to disable. Each tool needs `name`, `description`, JSON Schema `parameters`, and an `action`:
 
-- `service` / `script` — call an **allowlisted** Home Assistant service with Jinja-templated `data` / `target` (arguments are template variables). Allowed domains: `light`, `switch`, `fan`, `cover`, `climate`, `media_player`, `scene`, `input_*`, `counter`, `timer`, `vacuum`, `lock`, `number`, `select`, `button`, `humidifier`, `water_heater`, `valve`, `siren`, and exposed `script.*` only. For `scene.*`, every entity listed in the scene’s `entity_id` attribute must also be Assist-exposed.
+- `service` / `script` — call an **allowlisted** Home Assistant service with Jinja-templated `data` / `target` (arguments are template variables). Allowed domains: `light`, `switch`, `fan`, `cover`, `climate`, `media_player`, `scene`, `input_*`, `counter`, `timer`, `vacuum`, `lock`, `number`, `select`, `button`, `humidifier`, `water_heater`, `valve`, `siren`, and exposed `script.*` only. For `scene.*`, every entity listed in the scene’s `entity_id` attribute must also be Assist-exposed. Declaring `service: script.<name>` (or `type: script`) always requires that script entity to be Assist-exposed.
 - `template` — evaluate a **limited** Jinja `value_template` with the tool arguments (formats/transforms args only — **no** `states()` / hass access)
 
-Entity, area, device, label, and floor targets are resolved with HA’s target helpers; **every** resolved entity must be **exposed to Assist**, or the call is denied. Targeting `all` is rejected. Domain/service ids are lowercased and must be plain `[a-z0-9_]+`. Reserved names (`Hass*`, `intent__*`, `GetLiveContext`, `web_search`, `x_search`, `code_interpreter`, …) are rejected. Template/service failures return to the model as tool errors. Custom tool specs are included in the response-memory fingerprint.
+Declared parameter constraints (`enum`, `minimum` / `maximum`, `minLength` / `maxLength`, `pattern`, `additionalProperties: false`) are enforced at call time; violations return a tool error and **no** Home Assistant service is called. Entity, area, device, label, and floor targets are resolved with HA’s target helpers (including `target.exclude`); matching selector keys in `target` and `data` are combined rather than overwritten. **Every** resolved entity must be **exposed to Assist**, or the call is denied. Targeting `all` is rejected. Domain/service ids are lowercased and must be plain `[a-z0-9_]+`. Reserved names (`Hass*`, `intent__*`, `GetLiveContext`, `web_search`, `x_search`, `code_interpreter`, …) are rejected. Template/service failures return to the model as tool errors. Custom tool specs are included in the response-memory fingerprint.
+
+**Chat Only** mode (`Chat Only (no device control)`): Assist tools stay off, and **service/script custom tools are not attached** (they can control devices). Read-only `template` custom tools still attach. Use tools or pipeline mode when you want device-controlling custom tools.
 
 ```yaml
 - name: set_porch_brightness
@@ -316,6 +318,8 @@ CI: Hassfest + Marketplace (hacs/action) validation + pytest on push/PR/nightly.
 ---
 
 ## Version
+
+**Unreleased** — Custom YAML tools hardenings (#80): enforce declared parameter constraints (`enum`, min/max, length, pattern, `additionalProperties: false`) before any service call; require Assist exposure for `service: script.<name>` the same as `type: script`; honor `target.exclude` and combine (never silently overwrite) colliding target/data selectors; in **Chat Only** mode, do not attach device-controlling (service/script) custom tools — template tools still work. README documents the chat-only behavior.
 
 **1.12.1** (2026-12-26) — Marketplace readiness for Home Assistant 2026.11+: README Marketplace wording and official install badge (with `ha-marketplace:exclude` markers for GitHub-only badge/install steps); `categories` and `connectivity` in the manifest; local `brand/` icons; drop undocumented `render_readme` from `hacs.json`; rename the HACS validation workflow to Marketplace Validation.
 
