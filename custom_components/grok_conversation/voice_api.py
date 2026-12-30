@@ -98,7 +98,7 @@ async def async_validate_voice_access(
                 return False, f"API key rejected for voice ({resp.status}): {text[:200]}"
             # 404 = endpoint path differs; fall through to TTS probe
             _LOGGER.debug("Voices list returned %s, probing TTS", resp.status)
-    except ClientError as err:
+    except (ClientError, TimeoutError) as err:
         _LOGGER.debug("Voices list failed: %s", err)
 
     # Tiny TTS probe
@@ -129,7 +129,7 @@ async def async_validate_voice_access(
                     f"({resp.status})",
                 )
             return False, f"Voice probe failed ({resp.status}): {text[:240]}"
-    except ClientError as err:
+    except (ClientError, TimeoutError) as err:
         return False, f"Could not reach xAI Voice API: {err}"
 
 
@@ -145,7 +145,7 @@ async def async_list_voices(
             if resp.status != 200:
                 return dict(XAI_VOICES)
             data = await resp.json(content_type=None)
-    except (ClientError, ValueError):
+    except (ClientError, TimeoutError, ValueError):
         return dict(XAI_VOICES)
 
     voices: dict[str, str] = {}
@@ -218,7 +218,7 @@ async def async_tts(
                     raise XAIVoiceError("TTS JSON response missing audio")
                 return base64.b64decode(audio_b64)
             return body
-    except ClientError as err:
+    except (ClientError, TimeoutError) as err:
         raise XAIVoiceError(f"xAI TTS network error: {err}") from err
 
 
@@ -488,7 +488,7 @@ async def async_stt(
                     status=resp.status,
                 )
             data = await resp.json(content_type=None)
-    except ClientError as err:
+    except (ClientError, TimeoutError) as err:
         raise XAIVoiceError(f"xAI STT network error: {err}") from err
 
     text = data.get("text") if isinstance(data, dict) else None
