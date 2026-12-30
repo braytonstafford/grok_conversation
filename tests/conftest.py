@@ -30,6 +30,18 @@ else:
     pytest_plugins = "pytest_homeassistant_custom_component"
 
 
+@pytest.fixture
+def hass_config_dir(hass_tmp_config_dir: str) -> str:
+    """Use a writable temp config dir.
+
+    Official pytest-homeassistant defaults to ``tests/testing_config``, which
+    is not created in this repo. HA 2026.12 TTS ``async_init_cache`` then fails
+    with ``Cannot write …/tts`` (parent missing), so the TTS platform never
+    loads. Both PHACC and pytest-homeassistant provide ``hass_tmp_config_dir``.
+    """
+    return hass_tmp_config_dir
+
+
 @pytest.fixture(autouse=True)
 def auto_enable_custom_integrations(enable_custom_integrations):
     """Enable custom integrations for all tests."""
