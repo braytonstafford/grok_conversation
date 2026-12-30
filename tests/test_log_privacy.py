@@ -663,6 +663,43 @@ async def test_service_call_error_message_is_metadata_only(
     assert SENTINEL_API in _debug_text(caplog)
 
 
+async def test_document_upload_error_message_is_metadata_only(
+    tmp_path: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Document Files API upload raises metadata-only HomeAssistantError (#91 R2 SF1)."""
+    import openai
+    from pathlib import Path
+
+    from custom_components.grok_conversation.api_helpers import (
+        async_upload_file_for_chat,
+    )
+
+    doc = Path(tmp_path) / "notes.pdf"
+    doc.write_bytes(b"%PDF-1.4 sentinel-doc")
+
+    client = MagicMock()
+    client.files.create = AsyncMock(
+        side_effect=openai.APIError(
+            message=f"upload boom {SENTINEL_API}",
+            request=MagicMock(),
+            body={"error": {"message": SENTINEL_API}},
+        )
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(HomeAssistantError) as excinfo:
+            await async_upload_file_for_chat(client, doc)
+
+    assert "Failed to upload document" in str(excinfo.value)
+    assert "APIError" in str(excinfo.value)
+    assert SENTINEL_API not in str(excinfo.value)
+    assert excinfo.value.__cause__ is None
+    _assert_absent_at_info_or_above(caplog, SENTINEL_API)
+    assert SENTINEL_API in _debug_text(caplog)
+
+
 async def test_custom_tool_exception_does_not_log_tool_args(
     hass: HomeAssistant,
     caplog: pytest.LogCaptureFixture,

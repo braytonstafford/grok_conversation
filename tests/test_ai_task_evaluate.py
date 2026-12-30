@@ -265,7 +265,7 @@ def test_parse_evaluation_response_builds_typed_answers(
                     "probabilities": {"door": 0.8, "other": 0.2},
                 },
             },
-            "one of",
+            "not among the criteria",
         ),
         (
             {
@@ -328,6 +328,77 @@ def test_parse_evaluation_response_wraps_malformed_fields(
         parse_evaluation_response({"delivered": {}}, questions)
     with pytest.raises(HomeAssistantError, match="delivered.*malformed"):
         parse_evaluation_response({"delivered": {"noul": "nope"}}, questions)
+
+
+def test_parse_evaluation_choice_error_omits_model_choice(
+    stub_evaluation_types: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Invalid choice HA error keeps question id, omits model value (#91 R2 SF2)."""
+    import logging
+
+    sentinel = "SENTINEL_MODEL_OUTPUT_do_not_log_at_warning"
+    questions = {
+        "location": {
+            "type": "choice",
+            "instructions": "Where?",
+            "criteria": {"door": "Front door", "other": "Elsewhere"},
+        },
+    }
+    raw = {
+        "location": {
+            "choice": sentinel,
+            "probabilities": {"door": 0.8, "other": 0.2},
+        }
+    }
+
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(HomeAssistantError) as excinfo:
+            parse_evaluation_response(raw, questions)
+
+    assert "location" in str(excinfo.value)
+    assert "not among the criteria" in str(excinfo.value)
+    assert sentinel not in str(excinfo.value)
+    debug = "\n".join(
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.DEBUG
+        and r.name.startswith("custom_components.grok_conversation")
+    )
+    assert sentinel in debug
+
+
+def test_parse_evaluation_malformed_error_omits_parse_detail(
+    stub_evaluation_types: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Malformed field HA error omits parse exception text (#91 R2 SF2)."""
+    import logging
+
+    sentinel = "SENTINEL_MODEL_OUTPUT_do_not_log_at_warning"
+    questions = {
+        "delivered": {"type": "noul", "instructions": "Arrived?"},
+    }
+
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(HomeAssistantError) as excinfo:
+            parse_evaluation_response(
+                {"delivered": {"noul": f"bad-{sentinel}"}},
+                questions,
+            )
+
+    msg = str(excinfo.value)
+    assert "delivered" in msg
+    assert "malformed" in msg
+    assert sentinel not in msg
+    assert excinfo.value.__cause__ is None
+    debug = "\n".join(
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.DEBUG
+        and r.name.startswith("custom_components.grok_conversation")
+    )
+    assert sentinel in debug or "could not convert" in debug
 
 
 @pytest.mark.skipif(
