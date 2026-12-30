@@ -40,12 +40,13 @@ def mock_openai_client():
     """Mock openai.AsyncOpenAI used by the integration."""
     client = MagicMock()
     client.platform_headers = MagicMock(return_value={})
-    client.with_options.return_value.models.list = MagicMock(
+    # AsyncOpenAI.models.list is async; keep with_options in sync for callers
+    # that still chain it, but await models.list directly in setup/config flow.
+    models_list = AsyncMock(
         return_value=MagicMock(data=[MagicMock(id="grok-4.3-latest")])
     )
-    client.models.list = AsyncMock(
-        return_value=MagicMock(data=[MagicMock(id="grok-4.3-latest")])
-    )
+    client.models.list = models_list
+    client.with_options.return_value.models.list = models_list
     client.chat.completions.create = AsyncMock()
     client.responses.create = AsyncMock()
     client.files = MagicMock()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import hashlib
 import logging
 from types import MappingProxyType
@@ -236,25 +237,15 @@ def api_key_unique_id(api_key: str) -> str:
 
 async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str, Any]:
     """Validate the user input allows us to connect. Returns voice probe info."""
-
-    def sync_validate():
-        client = openai.AsyncOpenAI(
-            api_key=data[CONF_API_KEY],
-            base_url="https://api.x.ai/v1",
-            # Legacy HTTPX clients are supported at runtime only (openai 3.x / HTTPX2).
-            http_client=cast(Any, get_async_client(hass)),
-        )
-        return client.with_options(timeout=10.0).models.list()
-
-    try:
-        await hass.async_add_executor_job(sync_validate)
-    except openai.APIConnectionError:
-        raise
-    except openai.AuthenticationError:
-        raise
-    except Exception:
-        _LOGGER.exception("Unexpected exception during validation")
-        raise
+    client = openai.AsyncOpenAI(
+        api_key=data[CONF_API_KEY],
+        base_url="https://api.x.ai/v1",
+        # Legacy HTTPX clients are supported at runtime only (openai 3.x / HTTPX2).
+        http_client=cast(Any, get_async_client(hass)),
+    )
+    # AsyncOpenAI.models.list must be awaited; an executor job would only
+    # create a coroutine and never send the request.
+    await client.models.list(timeout=10.0)
 
     session = async_get_clientsession(hass)
     voice_ok, voice_detail = await async_validate_voice_access(
@@ -330,6 +321,41 @@ class OpenAIConfigFlow(ConfigFlow, domain=DOMAIN):
             data_schema=STEP_USER_DATA_SCHEMA,
             errors=errors,
             description_placeholders=description_placeholders,
+        )
+
+    async def async_step_reauth(
+        self, entry_data: Mapping[str, Any]
+    ) -> ConfigFlowResult:
+        """Perform reauth upon an API authentication error."""
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Dialog that informs the user that reauth is required."""
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            try:
+                await validate_input(self.hass, user_input)
+            except openai.APIConnectionError:
+                errors["base"] = "cannot_connect"
+            except openai.AuthenticationError:
+                errors["base"] = "invalid_auth"
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Unexpected exception during reauth")
+                errors["base"] = "unknown"
+            else:
+                return self.async_update_reload_and_abort(
+                    self._get_reauth_entry(),
+                    data_updates=user_input,
+                    unique_id=api_key_unique_id(user_input[CONF_API_KEY]),
+                )
+
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=STEP_USER_DATA_SCHEMA,
+            errors=errors,
         )
 
     @staticmethod
