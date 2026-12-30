@@ -268,8 +268,10 @@ def test_memory_fingerprint_includes_custom_tool_schema() -> None:
         }
         for t in build_custom_tools(SERVICE_YAML)
     ]
-    assert responses_memory_fingerprint("p", tools_a, model="m") != (
-        responses_memory_fingerprint("p", tools_b, model="m")
+    assert responses_memory_fingerprint(
+        configured_prompt="p", tools=tools_a, model="m"
+    ) != responses_memory_fingerprint(
+        configured_prompt="p", tools=tools_b, model="m"
     )
 
 
@@ -790,7 +792,9 @@ async def test_custom_tools_with_response_memory_fingerprint(
 
     formatted = chat_tool_to_responses_function(format_tool(tool, None))
     fp1 = responses_memory_fingerprint(
-        "You are helpful.", [formatted], model="grok-4.3-latest"
+        configured_prompt="You are helpful.",
+        tools=[formatted],
+        model="grok-4.3-latest",
     )
     other = dict(formatted)
     other["parameters"] = {
@@ -798,7 +802,9 @@ async def test_custom_tools_with_response_memory_fingerprint(
         "properties": {"brightness": {"type": "string"}},
     }
     fp2 = responses_memory_fingerprint(
-        "You are helpful.", [other], model="grok-4.3-latest"
+        configured_prompt="You are helpful.",
+        tools=[other],
+        model="grok-4.3-latest",
     )
     assert fp1 != fp2
 

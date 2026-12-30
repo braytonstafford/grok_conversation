@@ -3,6 +3,10 @@
 When enabled, Assist can chain Responses turns with ``previous_response_id``
 and ``store=true`` so only the new input is sent. xAI retains stored
 responses for 30 days (docs.grok.com Generate text / Responses API).
+
+Fingerprints are built from the integration's raw configuration inputs (prompt
+template, model, tool schemas, mode flags) — never from rendered system text —
+so volatile time/home/search context cannot reset the chain (#85).
 """
 
 from __future__ import annotations
@@ -11,6 +15,7 @@ import hashlib
 import json
 import time
 from collections import OrderedDict
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -149,13 +154,117 @@ class ResponseMemoryStore:
         self._by_key.clear()
 
 
-def responses_memory_fingerprint(
-    instructions: str | None,
-    tools: list[dict[str, Any]] | None,
-    *,
-    model: str | None = None,
-) -> str:
-    """Hash model + instructions + full tool specs for invalidation."""
+# Prefixed onto chained-turn system input items. xAI stores each previous
+# input with the conversation, so these updates accumulate server-side —
+# the model should prefer the latest values (see README).
+_VOLATILE_CHAIN_PREAMBLE = (
+    "Updated volatile context (use these values; they supersede any earlier "
+    "home/time/date or pre-search brief context still present in this "
+    "conversation):"
+)
+
+
+def flatten_generated_value(value: Any) -> str:
+    """Collapse whitespace so generated context values stay single-line.
+
+    Multiline person/weather attribute values would otherwise break the
+    structured volatile payload. User Jinja prompts that render ``now()`` or
+    live sensor states remain part of the configured prompt fingerprint and
+    can reset the chain — see README.
+    """
+    return " ".join(str(value).split())
+
+
+def render_ha_style_date_time_line(now: Any) -> str:
+    """Match ``homeassistant.helpers.llm.DATE_TIME_PROMPT`` rendered shape."""
+    return (
+        f"Current time is {now.strftime('%H:%M:%S')}. "
+        f"Today's date is {now.strftime('%Y-%m-%d')}."
+    )
+
+
+def format_volatile_chain_payload(parts: Sequence[str | None]) -> str | None:
+    """Build the system-input body for a chained volatile-context update."""
+    cleaned = [str(part).strip() for part in parts if part and str(part).strip()]
+    if not cleaned:
+        return None
+    body = "\n".join(cleaned)
+    return f"{_VOLATILE_CHAIN_PREAMBLE}\n{body}"
+
+
+def labeled_volatile_section(label: str, body: str | None) -> str | None:
+    """Prefix a chained-turn section so updates stay distinguishable."""
+    if not body or not str(body).strip():
+        return None
+    return f"{label}\n{str(body).strip()}"
+
+
+def volatile_context_input_item(payload: str) -> dict[str, str]:
+    """Build a Responses ``input`` system message for chained volatile context."""
+    return {"role": "system", "content": payload}
+
+
+def normalize_llm_api_ids(value: Any) -> list[str]:
+    """Normalize CONF_LLM_HASS_API to a sorted list of API id strings."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        return [text] if text else []
+    if isinstance(value, Iterable) and not isinstance(value, (bytes, bytearray)):
+        return sorted({str(item).strip() for item in value if str(item).strip()})
+    text = str(value).strip()
+    return [text] if text else []
+
+
+def stable_exposed_entities_signature(
+    exposed_entities: dict[str, Any] | None,
+) -> list[dict[str, str]]:
+    """Build a sorted entity_id + names (+ areas) signature without states.
+
+    Accepts either HA shape:
+
+    * 2026.7 ``helpers.llm._get_exposed_entities`` — bucketed
+      ``{"entities": {...}, "script": {...}, "calendar": {...}}``
+    * 2026.12+ ``components.homeassistant.llm.async_get_exposed_entities`` —
+      flat ``{entity_id: {names, domain, areas}}`` (calendars/scripts omitted)
+    """
+    if not exposed_entities:
+        return []
+    rows: list[dict[str, str]] = []
+    # Prefer the classic bucketed shape when any known bucket key is present.
+    if any(key in exposed_entities for key in ("entities", "script", "calendar")):
+        items: list[tuple[Any, Any]] = []
+        for bucket in ("entities", "script", "calendar"):
+            bucket_value = exposed_entities.get(bucket) or {}
+            if not isinstance(bucket_value, dict):
+                raise TypeError(
+                    f"exposure bucket {bucket!r} must be a dict, got "
+                    f"{type(bucket_value).__name__}"
+                )
+            items.extend(bucket_value.items())
+    else:
+        items = list(exposed_entities.items())
+        if items and not any(isinstance(info, dict) for _, info in items):
+            raise TypeError(
+                "flat exposure map values must be dicts with names/areas"
+            )
+    for entity_id, info in items:
+        if not isinstance(info, dict):
+            continue
+        rows.append(
+            {
+                "entity_id": str(entity_id),
+                "names": str(info.get("names") or ""),
+                "areas": str(info.get("areas") or ""),
+            }
+        )
+    rows.sort(key=lambda row: row["entity_id"])
+    return rows
+
+
+def _tool_signature(tools: list[dict[str, Any]] | None) -> list[Any]:
+    """Stable, sorted tool specs for fingerprinting."""
     tool_sig: list[Any] = []
     for tool in tools or []:
         if isinstance(tool, dict):
@@ -169,10 +278,46 @@ def responses_memory_fingerprint(
             json.dumps(t, sort_keys=True, default=str),
         )
     )
-    payload = {
+    return tool_sig
+
+
+def responses_memory_fingerprint(
+    *,
+    model: str | None = None,
+    configured_prompt: str | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    home_context_enabled: bool = False,
+    llm_api_ids: Sequence[str] | None = None,
+    interaction_mode: str | None = None,
+    location_context: str | None = None,
+    voice_optimized: bool | None = None,
+    send_user_name: bool | None = None,
+    exposed_entities: Sequence[dict[str, str]] | None = None,
+    extra_system_prompt: str | None = None,
+) -> str:
+    """Hash raw configuration inputs that should invalidate the memory chain.
+
+    Does **not** hash rendered system instructions or live entity states.
+    Exposed entity ids/names (not states), the raw configured prompt template,
+    and the caller ``extra_system_prompt`` are included so exposure or
+    restriction changes start a new chain. Volatile home/time/date, rendered
+    Jinja output, and the current HA API prompt are delivered separately as a
+    system input item on chained turns.
+    """
+    payload: dict[str, Any] = {
         "model": (model or "").strip(),
-        "instructions": instructions or "",
-        "tools": tool_sig,
+        "configured_prompt": configured_prompt if configured_prompt is not None else "",
+        "tools": _tool_signature(tools),
+        "home_context": bool(home_context_enabled),
+        "llm_api_ids": sorted(llm_api_ids) if llm_api_ids is not None else [],
+        "interaction_mode": (interaction_mode or "").strip(),
+        "location_context": (location_context or "").strip(),
+        "voice_optimized": bool(voice_optimized) if voice_optimized is not None else None,
+        "send_user_name": bool(send_user_name) if send_user_name is not None else None,
+        "exposed_entities": list(exposed_entities) if exposed_entities is not None else [],
+        "extra_system_prompt": (
+            extra_system_prompt if extra_system_prompt is not None else ""
+        ),
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import Any, Literal
 
 import openai
@@ -11,7 +12,7 @@ from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.const import CONF_LLM_HASS_API, MATCH_ALL
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import intent, llm
+from homeassistant.helpers import intent, llm, template
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 
@@ -24,6 +25,7 @@ from .api_helpers import (
     search_filters_from_options,
     should_use_live_search,
 )
+from .response_memory import flatten_generated_value
 from .const import (
     CONF_AUTO_MODEL_ROUTING,
     CONF_CHAT_MODEL,
@@ -219,14 +221,77 @@ class OpenAIConversationEntity(
             return text
         return fallback
 
+    def _build_volatile_home_context(self) -> str | None:
+        """Build time / presence / weather for the current turn.
+
+        Values are flattened to a single line so multiline person/weather
+        attributes stay structured. Returns ``None`` when home context is off.
+        When on, always emits presence/weather lines (including explicit
+        ``(none)``) so a chained memory turn can supersede earlier values.
+        Built separately from the configured prompt — never inferred by
+        stripping rendered system text (#85).
+        """
+        options = self._llm_options()
+        if not options.get(CONF_HOME_CONTEXT, RECOMMENDED_HOME_CONTEXT):
+            return None
+
+        parts: list[str] = []
+        now = dt_util.now()
+        parts.append(
+            f"Current local time: {now.strftime('%A %Y-%m-%d %H:%M')}."
+        )
+        people: list[str] = []
+        for state in self.hass.states.async_all("person"):
+            name = flatten_generated_value(
+                state.attributes.get("friendly_name", state.entity_id)
+            )
+            people.append(
+                f"{name}={flatten_generated_value(state.state)}"
+            )
+        if people:
+            parts.append("Person presence: " + ", ".join(people[:12]) + ".")
+        else:
+            parts.append("Person presence: (none).")
+        weather = next(
+            (
+                s
+                for s in self.hass.states.async_all("weather")
+                if s.state not in ("unavailable", "unknown")
+            ),
+            None,
+        )
+        if weather:
+            temp = weather.attributes.get("temperature")
+            unit = flatten_generated_value(
+                weather.attributes.get("temperature_unit", "")
+            )
+            state_text = flatten_generated_value(weather.state)
+            entity_id = flatten_generated_value(weather.entity_id)
+            temp_bit = (
+                f", {flatten_generated_value(temp)}{unit}"
+                if temp is not None
+                else ""
+            )
+            parts.append(
+                f"Weather entity {entity_id}: {state_text}{temp_bit}."
+            )
+        else:
+            parts.append("Weather: (none).")
+        return "\n".join(parts)
+
     def _build_factual_context(
-        self, user_input: conversation.ConversationInput
+        self,
+        user_input: conversation.ConversationInput,
+        *,
+        volatile_home_context: str | None = None,
     ) -> str:
-        """Location, local time, presence, weather — needed by live search.
+        """Location plus optional volatile home context — for live search.
 
         Always attach this to the search pass even when HA tools are present
         (#27). Persona/voice bits are built separately and also attached on
-        the search pass (#32).
+        the search pass (#32). Volatile home/time lines are a separate value
+        (passed in or built here) so response-memory can fingerprint the
+        configured prompt without stripping rendered text (#85).
         """
         options = self._llm_options()
         parts: list[str] = []
@@ -242,38 +307,26 @@ class OpenAIConversationEntity(
             if tz:
                 parts.append(f"Home Assistant timezone: {tz}.")
 
-        if options.get(CONF_HOME_CONTEXT, RECOMMENDED_HOME_CONTEXT):
-            now = dt_util.now()
-            parts.append(
-                f"Current local time: {now.strftime('%A %Y-%m-%d %H:%M')}."
-            )
-            people = []
-            for state in self.hass.states.async_all("person"):
-                people.append(
-                    f"{state.attributes.get('friendly_name', state.entity_id)}={state.state}"
-                )
-            if people:
-                parts.append("Person presence: " + ", ".join(people[:12]) + ".")
-            weather = next(
-                (
-                    s
-                    for s in self.hass.states.async_all("weather")
-                    if s.state not in ("unavailable", "unknown")
-                ),
-                None,
-            )
-            if weather:
-                temp = weather.attributes.get("temperature")
-                unit = weather.attributes.get("temperature_unit", "")
-                parts.append(
-                    f"Weather entity {weather.entity_id}: {weather.state}"
-                    + (f", {temp}{unit}" if temp is not None else "")
-                    + "."
-                )
+        volatile = (
+            volatile_home_context
+            if volatile_home_context is not None
+            else self._build_volatile_home_context()
+        )
+        if volatile is not None:
+            parts.append(volatile)
 
         return "\n".join(parts)
 
-    def _build_persona_context(
+    async def _async_get_auth_user(self, user_id: str | None) -> Any | None:
+        """Load an auth user, awaiting ``async_get_user`` when it is a coroutine."""
+        if not user_id or not self.hass.auth:
+            return None
+        user = self.hass.auth.async_get_user(user_id)
+        if inspect.isawaitable(user):
+            user = await user
+        return user
+
+    async def _build_persona_context(
         self, user_input: conversation.ConversationInput
     ) -> str:
         """Voice-style and user-name hints (not required for search grounding)."""
@@ -284,7 +337,7 @@ class OpenAIConversationEntity(
             parts.append(VOICE_OPTIMIZED_SUFFIX.strip())
 
         if options.get(CONF_SEND_USER_NAME, RECOMMENDED_SEND_USER_NAME):
-            name = self._resolve_user_name(user_input)
+            name = await self._async_resolve_user_name(user_input)
             if name:
                 parts.append(
                     f"The current user is named {name}. Address them by name when natural."
@@ -292,21 +345,59 @@ class OpenAIConversationEntity(
 
         return "\n".join(parts)
 
-    def _build_extra_system_prompt(
-        self, user_input: conversation.ConversationInput
+    async def _build_extra_system_prompt(
+        self,
+        user_input: conversation.ConversationInput,
+        *,
+        volatile_home_context: str | None = None,
     ) -> str:
         """Assemble persona + factual context for the main LLM / tool path."""
         parts = [
             p
             for p in (
-                self._build_persona_context(user_input),
-                self._build_factual_context(user_input),
+                await self._build_persona_context(user_input),
+                self._build_factual_context(
+                    user_input, volatile_home_context=volatile_home_context
+                ),
             )
             if p
         ]
         return "\n".join(parts)
 
-    def _resolve_user_name(
+    async def _async_render_configured_prompt(
+        self,
+        user_input: conversation.ConversationInput,
+        options: dict[str, Any],
+        *,
+        llm_context: llm.LLMContext,
+    ) -> str:
+        """Render the configured Jinja prompt the same way HA's chat log does.
+
+        Used so chained memory turns can deliver the current rendered output
+        without parsing the joined system prompt (#85 SF1). Only called when
+        response memory is enabled.
+        """
+        prompt = options.get(CONF_PROMPT) or llm.DEFAULT_INSTRUCTIONS_PROMPT
+        user_name: str | None = None
+        context = user_input.context
+        user_id = getattr(context, "user_id", None) if context else None
+        user = await self._async_get_auth_user(user_id)
+        if user and getattr(user, "name", None):
+            user_name = user.name
+        try:
+            return template.Template(str(prompt), self.hass).async_render(
+                {
+                    "ha_name": self.hass.config.location_name,
+                    "user_name": user_name,
+                    "llm_context": llm_context,
+                },
+                parse_result=False,
+            )
+        except Exception as err:  # noqa: BLE001
+            LOGGER.warning("Error rendering configured prompt for memory: %s", err)
+            return str(prompt)
+
+    async def _async_resolve_user_name(
         self, user_input: conversation.ConversationInput
     ) -> str | None:
         """Best-effort user display name from person entity or HA user."""
@@ -316,8 +407,8 @@ class OpenAIConversationEntity(
             for state in self.hass.states.async_all("person"):
                 if state.attributes.get("user_id") == user_id:
                     return state.attributes.get("friendly_name") or state.name
-            user = self.hass.auth.async_get_user(user_id) if self.hass.auth else None
-            if user and user.name:
+            user = await self._async_get_auth_user(user_id)
+            if user and getattr(user, "name", None):
                 return user.name
         return None
 
@@ -487,11 +578,29 @@ class OpenAIConversationEntity(
         # Chat-only: disable LLM HASS API tools
         llm_api_option = None if mode == MODE_CHAT_ONLY else options.get(CONF_LLM_HASS_API)
 
-        extra = self._build_extra_system_prompt(user_input)
+        # Volatile home/time is a first-class value (not stripped from rendered
+        # system text). Still attached on the first-turn system prompt; chained
+        # memory turns receive it as a system input item (#85).
+        volatile_home = self._build_volatile_home_context()
+        extra = await self._build_extra_system_prompt(
+            user_input, volatile_home_context=volatile_home
+        )
         user_extra = user_input.extra_system_prompt or ""
         combined_extra = "\n".join(p for p in (extra, user_extra) if p)
+        memory_presearch_brief: str | None = None
 
         llm_context = user_input.as_llm_context(DOMAIN)
+        response_memory = bool(
+            options.get(CONF_RESPONSE_MEMORY, RECOMMENDED_RESPONSE_MEMORY)
+        )
+        # Only render for memory chaining — avoids auth lookups when memory is off.
+        rendered_user_prompt = (
+            await self._async_render_configured_prompt(
+                user_input, options, llm_context=llm_context
+            )
+            if response_memory
+            else None
+        )
         try:
             await chat_log.async_provide_llm_data(
                 llm_context,
@@ -502,6 +611,10 @@ class OpenAIConversationEntity(
         except conversation.ConverseError as err:
             LOGGER.error("ConverseError in async_provide_llm_data: %s", err)
             return err.as_conversation_result()
+
+        memory_api_prompt = (
+            getattr(chat_log.llm_api, "api_prompt", None) if chat_log.llm_api else None
+        )
 
         # Opt-in custom YAML tools sit beside Assist tools on the same llm_api
         # so streaming / search / CI / response memory all see them. Chat-only
@@ -532,7 +645,7 @@ class OpenAIConversationEntity(
 
         # Prefix username on latest user message when enabled
         if options.get(CONF_SEND_USER_NAME, RECOMMENDED_SEND_USER_NAME):
-            name = self._resolve_user_name(user_input)
+            name = await self._async_resolve_user_name(user_input)
             if name and messages:
                 for i in range(len(messages) - 1, -1, -1):
                     if messages[i].get("role") == "user":
@@ -562,9 +675,6 @@ class OpenAIConversationEntity(
 
         code_interpreter = bool(
             options.get(CONF_CODE_INTERPRETER, RECOMMENDED_CODE_INTERPRETER)
-        )
-        response_memory = bool(
-            options.get(CONF_RESPONSE_MEMORY, RECOMMENDED_RESPONSE_MEMORY)
         )
         use_inline = bool(
             live_search
@@ -597,6 +707,21 @@ class OpenAIConversationEntity(
                     search_filters=search_filters,
                     code_interpreter=code_interpreter,
                     response_memory=response_memory,
+                    memory_volatile_payload=(
+                        volatile_home if response_memory else None
+                    ),
+                    memory_presearch_brief=(
+                        memory_presearch_brief if response_memory else None
+                    ),
+                    memory_api_prompt=(
+                        memory_api_prompt if response_memory else None
+                    ),
+                    memory_extra_system_prompt=(
+                        user_extra if response_memory else None
+                    ),
+                    memory_rendered_user_prompt=(
+                        rendered_user_prompt if response_memory else None
+                    ),
                 )
             except HomeAssistantError:
                 raise
@@ -645,13 +770,15 @@ class OpenAIConversationEntity(
             if options.get(CONF_PROMPT):
                 search_system.append(str(options.get(CONF_PROMPT)))
             # Factual context ALWAYS reaches the search pass (#27), even with HA tools
-            factual = self._build_factual_context(user_input)
+            factual = self._build_factual_context(
+                user_input, volatile_home_context=volatile_home
+            )
             if factual:
                 search_system.append(factual)
             # Always attach persona/voice on the search pass (#32) — previously
             # skipped whenever HA tools were present, which made Assist sound
             # like a recap bot.
-            persona = self._build_persona_context(user_input)
+            persona = await self._build_persona_context(user_input)
             if persona:
                 search_system.append(persona)
             if user_extra:
@@ -742,9 +869,12 @@ class OpenAIConversationEntity(
                         brief = brief[:4000] + "…"
                     search_note = (
                         "Live search results for this user question "
-                        "(use these facts; do not claim you lack real-time data):\n"
-                        f"{brief}"
+                        "(use these facts; do not claim you lack real-time "
+                        f"data):\n{brief}"
                     )
+                    # Keep the brief as a separate value for chained memory
+                    # turns (fingerprint never sees rendered text) (#85).
+                    memory_presearch_brief = search_note
                     new_messages: list[dict[str, Any]] = []
                     inserted = False
                     for msg in messages:
@@ -792,6 +922,21 @@ class OpenAIConversationEntity(
                 fallback_model=fallback_model,
                 code_interpreter=code_interpreter,
                 response_memory=response_memory,
+                memory_volatile_payload=(
+                    volatile_home if response_memory else None
+                ),
+                memory_presearch_brief=(
+                    memory_presearch_brief if response_memory else None
+                ),
+                memory_api_prompt=(
+                    memory_api_prompt if response_memory else None
+                ),
+                memory_extra_system_prompt=(
+                    user_extra if response_memory else None
+                ),
+                memory_rendered_user_prompt=(
+                    rendered_user_prompt if response_memory else None
+                ),
             )
         except HomeAssistantError:
             raise
