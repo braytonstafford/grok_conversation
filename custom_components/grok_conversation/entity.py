@@ -182,6 +182,23 @@ def _assist_exposed_entities_signature(hass: Any, assistant: str | None) -> list
     return stable_exposed_entities_signature(exposed)
 
 
+def _memory_assistant_id(chat_log: conversation.ChatLog) -> str | None:
+    """Assistant id used for Assist exposure (always ``conversation`` in HA).
+
+    Prefer ``llm_context.assistant`` when present. On some HA versions the
+    merged/namespaced API instance may omit it even though Assist tools are
+    attached — fall back to ``conversation.DOMAIN`` whenever an llm_api is set.
+    """
+    llm_api = getattr(chat_log, "llm_api", None)
+    if llm_api is None:
+        return None
+    llm_context = getattr(llm_api, "llm_context", None)
+    assistant = getattr(llm_context, "assistant", None)
+    if assistant:
+        return str(assistant)
+    return getattr(conversation, "DOMAIN", "conversation")
+
+
 def _responses_memory_fingerprint_from_options(
     *,
     model: str | None,
@@ -1828,10 +1845,10 @@ class GrokBaseLLMEntity(Entity):
         # Fingerprint raw config + Assist exposure ids/names (not states) +
         # caller extra_system_prompt. Never hash rendered instructions or
         # live entity state (#85).
-        llm_context = getattr(getattr(chat_log, "llm_api", None), "llm_context", None)
-        assistant = getattr(llm_context, "assistant", None)
         exposed_sig = (
-            _assist_exposed_entities_signature(self.hass, assistant)
+            _assist_exposed_entities_signature(
+                self.hass, _memory_assistant_id(chat_log)
+            )
             if use_memory
             else []
         )

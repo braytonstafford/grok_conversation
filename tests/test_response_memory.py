@@ -1045,6 +1045,29 @@ def test_fingerprint_includes_exposure_and_extra_prompt() -> None:
     assert "state" not in sig[0]
 
 
+def test_memory_assistant_id_falls_back_when_context_missing() -> None:
+    """Merged/namespaced llm_api without assistant still fingerprints exposure."""
+    from custom_components.grok_conversation.entity import _memory_assistant_id
+
+    bare = MagicMock()
+    bare.llm_api = None
+    assert _memory_assistant_id(bare) is None
+
+    with_assistant = MagicMock()
+    with_assistant.llm_api = SimpleNamespace(
+        llm_context=SimpleNamespace(assistant="conversation")
+    )
+    assert _memory_assistant_id(with_assistant) == "conversation"
+
+    missing_assistant = MagicMock()
+    missing_assistant.llm_api = SimpleNamespace(llm_context=SimpleNamespace())
+    assert _memory_assistant_id(missing_assistant) == "conversation"
+
+    no_context = MagicMock()
+    no_context.llm_api = SimpleNamespace(llm_context=None)
+    assert _memory_assistant_id(no_context) == "conversation"
+
+
 def test_chat_log_detects_namespaced_get_datetime() -> None:
     """HA 2026.10 ``llm__GetDateTime`` counts as GetDateTime (#85 SF2)."""
     from custom_components.grok_conversation.entity import (
@@ -1165,6 +1188,7 @@ async def test_response_memory_exposure_change_resets_and_delivers_api_prompt(
     hass.states.async_set("light.hall", "off", {"friendly_name": "Hall"})
     async_expose_entity(hass, "conversation", "light.kitchen", True)
     async_expose_entity(hass, "conversation", "light.hall", False)
+    await hass.async_block_till_done()
 
     entity = _conversation_entity(hass, mock_config_entry)
     opts = {
@@ -1199,6 +1223,7 @@ async def test_response_memory_exposure_change_resets_and_delivers_api_prompt(
     assert "Hall" not in (first.get("instructions") or "")
 
     async_expose_entity(hass, "conversation", "light.hall", True)
+    await hass.async_block_till_done()
 
     chat_log2 = ChatLog(hass=hass, conversation_id=conv_id)
     chat_log2.async_add_user_content(conversation.UserContent(content="Again"))
@@ -1217,6 +1242,7 @@ async def test_response_memory_exposure_change_resets_and_delivers_api_prompt(
         )
 
     second = mock_openai_client.responses.create.await_args_list[-1].kwargs
+    # Exposure id/name fingerprint must change — do not chain.
     assert second.get("previous_response_id") is None
     instructions = second.get("instructions") or ""
     assert "Kitchen" in instructions
