@@ -1833,14 +1833,14 @@ async def test_sf_scene_apply_requires_original_keys_exposed(
     assert called is False
 
 
-async def test_sf_non_group_entity_id_attr_not_expanded(
+async def test_sf_non_group_entity_id_attr_fail_closed(
     hass: HomeAssistant,
 ) -> None:
-    """Non-group entities with an entity_id attribute stay leaves under exclude."""
+    """Non-group entities with an entity_id attribute fail closed under exclude."""
     for eid in ("light.a", "light.b", "light.c"):
         hass.states.async_set(eid, "off")
         async_expose_entity(hass, "conversation", eid, True)
-    # media_player is not a helper/legacy group even with entity_id attr.
+    # media_player is not a helper/legacy/YAML group even with entity_id attr.
     hass.states.async_set(
         "media_player.room",
         "playing",
@@ -1848,14 +1848,15 @@ async def test_sf_non_group_entity_id_attr_not_expanded(
     )
     async_expose_entity(hass, "conversation", "media_player.room", True)
 
-    calls: list[Any] = []
+    called = False
 
-    async def _capture(call):
-        calls.append(call)
+    async def _capture(_call):
+        nonlocal called
+        called = True
 
     hass.services.async_register("light", "turn_on", _capture)
     yaml_text = """
-- name: leave_media_player
+- name: deny_media_player_aggregate
   description: non-group with entity_id attr
   parameters:
     type: object
@@ -1872,14 +1873,17 @@ async def test_sf_non_group_entity_id_attr_not_expanded(
 """
     tool = build_custom_tools(yaml_text)[0]
     api = _mock_llm_api(hass, tool)
-    await tool.async_call(
-        hass,
-        llm.ToolInput(tool_name="leave_media_player", tool_args={}),
-        api.llm_context,
-    )
-    assert len(calls) == 1
-    # media_player.room is not expanded; light.a/b are not targeted via it.
-    assert _entity_ids_from_call(calls[0]) == {"media_player.room", "light.c"}
+    try:
+        await tool.async_call(
+            hass,
+            llm.ToolInput(tool_name="deny_media_player_aggregate", tool_args={}),
+            api.llm_context,
+        )
+        raise AssertionError("expected fail-closed for unknown aggregate")
+    except HomeAssistantError as err:
+        assert "not a recognized" in str(err).lower()
+        assert "media_player.room" in str(err)
+    assert called is False
 
 
 def test_sf_exclude_whitespace_only_scalar_rejected() -> None:
@@ -1944,3 +1948,187 @@ async def test_sf_templated_data_exclude_rejected_for_non_script(
         assert "data.exclude" in str(err).lower()
         assert "target.exclude" in str(err).lower()
     assert called is False
+
+
+def _yaml_group_no_unique_id(
+    hass: HomeAssistant, group_id: str, members: list[str]
+) -> None:
+    """Simulate a YAML ``platform: group`` entity without a unique_id/registry."""
+    from homeassistant.helpers import entity_registry as er
+    from homeassistant.helpers.entity import entity_sources
+
+    assert er.async_get(hass).async_get(group_id) is None
+    hass.states.async_set(group_id, "on", {"entity_id": members})
+    entity_sources(hass)[group_id] = {"domain": "group"}
+    async_expose_entity(hass, "conversation", group_id, True)
+
+
+async def test_yaml_group_no_unique_id_direct_and_excluded(
+    hass: HomeAssistant,
+) -> None:
+    """YAML light groups without unique_id expand for include and exclude."""
+    for eid in ("light.a", "light.b", "light.c"):
+        hass.states.async_set(eid, "off")
+        async_expose_entity(hass, "conversation", eid, True)
+    _yaml_group_no_unique_id(hass, "light.inner", ["light.a", "light.b"])
+
+    calls: list[Any] = []
+
+    async def _capture(call):
+        calls.append(call)
+
+    hass.services.async_register("light", "turn_on", _capture)
+
+    # Direct target of YAML group with exclude member.
+    yaml_direct = """
+- name: yaml_except_b
+  description: YAML light group no unique_id
+  parameters:
+    type: object
+    properties: {}
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      entity_id: light.inner
+      exclude:
+        entity_id: light.b
+"""
+    tool = build_custom_tools(yaml_direct)[0]
+    api = _mock_llm_api(hass, tool)
+    await tool.async_call(
+        hass,
+        llm.ToolInput(tool_name="yaml_except_b", tool_args={}),
+        api.llm_context,
+    )
+    assert len(calls) == 1
+    assert _entity_ids_from_call(calls[0]) == {"light.a"}
+
+    # Excluding the YAML group removes its members from a broader include.
+    calls.clear()
+    yaml_exclude_group = """
+- name: all_but_yaml_group
+  description: exclude YAML group
+  parameters:
+    type: object
+    properties: {}
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      entity_id:
+        - light.a
+        - light.b
+        - light.c
+      exclude:
+        entity_id: light.inner
+"""
+    tool = build_custom_tools(yaml_exclude_group)[0]
+    api = _mock_llm_api(hass, tool)
+    await tool.async_call(
+        hass,
+        llm.ToolInput(tool_name="all_but_yaml_group", tool_args={}),
+        api.llm_context,
+    )
+    assert len(calls) == 1
+    assert _entity_ids_from_call(calls[0]) == {"light.c"}
+
+
+async def test_yaml_group_no_unique_id_via_area_and_scene_apply(
+    hass: HomeAssistant,
+) -> None:
+    """YAML groups expand with area targets and inside scene.apply."""
+    from homeassistant.helpers import entity_registry as er
+
+    area = ar.async_get(hass).async_create("YamlKitchen")
+    registry = er.async_get(hass)
+    for suffix in ("ya", "yb"):
+        entry = registry.async_get_or_create(
+            "light", "test", f"yaml_{suffix}", suggested_object_id=f"yaml_{suffix}"
+        )
+        registry.async_update_entity(entry.entity_id, area_id=area.id)
+        hass.states.async_set(entry.entity_id, "off")
+        async_expose_entity(hass, "conversation", entry.entity_id, True)
+
+    light_a = registry.async_get_entity_id("light", "test", "yaml_ya")
+    light_b = registry.async_get_entity_id("light", "test", "yaml_yb")
+    assert light_a and light_b
+
+    # Unregistered YAML group (no unique_id) of the area members.
+    _yaml_group_no_unique_id(hass, "light.yaml_inner", [light_a, light_b])
+    assert registry.async_get("light.yaml_inner") is None
+
+    calls: list[Any] = []
+
+    async def _capture(call):
+        calls.append(call)
+
+    hass.services.async_register("light", "turn_on", _capture)
+    # Area returns members; also target the YAML group. Without expansion the
+    # group leaf would still turn on the excluded member.
+    yaml_area = f"""
+- name: area_and_yaml_group
+  description: area plus YAML group
+  parameters:
+    type: object
+    properties: {{}}
+  action:
+    type: service
+    service: light.turn_on
+    target:
+      area_id: {area.id}
+      entity_id: light.yaml_inner
+      exclude:
+        entity_id: {light_b}
+"""
+    tool = build_custom_tools(yaml_area)[0]
+    api = _mock_llm_api(hass, tool)
+    await tool.async_call(
+        hass,
+        llm.ToolInput(tool_name="area_and_yaml_group", tool_args={}),
+        api.llm_context,
+    )
+    assert len(calls) == 1
+    targeted = _entity_ids_from_call(calls[0])
+    assert light_b not in targeted
+    assert light_a in targeted
+    assert "light.yaml_inner" not in targeted
+
+    # scene.apply with the YAML group as an original key expands members.
+    async_expose_entity(hass, "conversation", "light.yaml_inner", True)
+    yaml_apply = f"""
+- name: apply_yaml_group
+  description: scene.apply YAML group
+  parameters:
+    type: object
+    properties: {{}}
+  action:
+    type: service
+    service: scene.apply
+    target:
+      exclude:
+        entity_id: {light_b}
+    data:
+      entities:
+        light.yaml_inner:
+          state: "on"
+"""
+    tool = build_custom_tools(yaml_apply)[0]
+    api = _mock_llm_api(hass, tool)
+    apply_called = False
+
+    async def _apply_capture(_call):
+        nonlocal apply_called
+        apply_called = True
+
+    hass.services.async_register("scene", "apply", _apply_capture)
+    try:
+        await tool.async_call(
+            hass,
+            llm.ToolInput(tool_name="apply_yaml_group", tool_args={}),
+            api.llm_context,
+        )
+        raise AssertionError("expected scene.apply denial for excluded member")
+    except HomeAssistantError as err:
+        assert "excluded" in str(err).lower()
+    assert apply_called is False

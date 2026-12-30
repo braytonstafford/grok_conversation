@@ -45,6 +45,7 @@ from homeassistant.exceptions import (
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import group as group_helper
 from homeassistant.helpers import llm
+from homeassistant.helpers.entity import entity_sources
 from homeassistant.helpers.target import (
     TargetSelection,
     async_extract_referenced_entity_ids,
@@ -802,14 +803,24 @@ def _merge_target_selectors(
 
 
 def _is_helper_or_legacy_group(hass: HomeAssistant, entity_id: str) -> bool:
-    """True for legacy ``group.*`` and helper groups (registry platform ``group``)."""
+    """True for legacy ``group.*`` and helper/YAML groups.
+
+    Recognizes:
+    * ``group.*`` (old-style groups)
+    * entity-registry ``platform == \"group\"`` (helpers with a unique_id)
+    * ``entity_sources`` domain ``group`` (loaded YAML ``platform: group``
+      entities, including those without a unique_id / registry entry)
+    """
     entity_id = _normalize_entity_id(entity_id)
     if not entity_id:
         return False
     if entity_id.startswith("group."):
         return True
     entry = er.async_get(hass).async_get(entity_id)
-    return entry is not None and entry.platform == "group"
+    if entry is not None and entry.platform == "group":
+        return True
+    source = entity_sources(hass).get(entity_id)
+    return source is not None and source.get("domain") == "group"
 
 
 def _entity_id_attr_members(
@@ -853,19 +864,29 @@ def _require_group_members(hass: HomeAssistant, entity_id: str) -> list[str]:
     return members
 
 
+def _deny_unknown_aggregate(entity_id: str) -> None:
+    """Refuse unrecognized controlling aggregates that expose ``entity_id``."""
+    raise HomeAssistantError(
+        f"Entity '{entity_id}' exposes member entity_ids but is not a "
+        "recognized helper or legacy group; refusing to continue while "
+        "exclusions/member checks are active."
+    )
+
+
 def _expand_entity_id_attributes(
     hass: HomeAssistant,
     entity_ids: set[str],
     *,
     leave_domains: frozenset[str] = frozenset(),
 ) -> set[str]:
-    """Recursively expand helper/legacy groups via their ``entity_id`` attribute.
+    """Recursively expand helper/legacy/YAML groups via ``entity_id``.
 
-    Only ``group.*`` and entity-registry ``platform == \"group\"`` entities are
-    expanded — other entities that happen to expose ``entity_id`` stay leaves.
-    Entities whose domain is in ``leave_domains`` (typically ``scene``) stay as
-    leaf targets for the service call. Known groups whose members cannot be
-    read fail closed. Cycles fail closed.
+    Known groups: ``group.*``, registry ``platform == \"group\"``, and
+    ``entity_sources`` domain ``group``. Entities whose domain is in
+    ``leave_domains`` (typically ``scene``) stay as leaf targets. Known
+    groups whose members cannot be read fail closed. Any other entity that
+    exposes an ``entity_id`` member list fails closed (never treated as a
+    silent leaf). Cycles fail closed.
     """
     result: set[str] = set()
     visiting: set[str] = set()
@@ -884,12 +905,15 @@ def _expand_entity_id_attributes(
             return
         visiting.add(entity_id)
         domain = entity_id.split(".", 1)[0]
-        if domain not in leave_domains and _is_helper_or_legacy_group(
-            hass, entity_id
-        ):
+        if domain in leave_domains:
+            result.add(entity_id)
+        elif _is_helper_or_legacy_group(hass, entity_id):
             for member in _require_group_members(hass, entity_id):
                 _walk(member)
         else:
+            nested = _entity_id_attr_members(hass, entity_id)
+            if nested is not None:
+                _deny_unknown_aggregate(entity_id)
             result.add(entity_id)
         visiting.remove(entity_id)
         done.add(entity_id)
@@ -906,11 +930,12 @@ def _expand_entity_id_attributes(
 def _controlled_members_including_groups(
     hass: HomeAssistant, entity_ids: set[str] | list[str]
 ) -> set[str]:
-    """Expand scene and helper/legacy-group members recursively.
+    """Expand scene and helper/legacy/YAML-group members recursively.
 
-    Scenes always expand their ``entity_id`` list when present. Helper and
-    legacy groups expand (fail closed when members cannot be read). Other
-    entities stay leaves even if they expose an ``entity_id`` attribute.
+    Scenes always expand their ``entity_id`` list when present. Known helper
+    and legacy groups expand (fail closed when members cannot be read). Any
+    other entity that exposes an ``entity_id`` member list fails closed —
+    never treated as a silent leaf.
     """
     members: set[str] = set()
     visiting: set[str] = set()
@@ -938,6 +963,9 @@ def _controlled_members_including_groups(
             for child in _require_group_members(hass, entity_id):
                 _walk(child)
         else:
+            nested = _entity_id_attr_members(hass, entity_id)
+            if nested is not None:
+                _deny_unknown_aggregate(entity_id)
             members.add(entity_id)
         visiting.remove(entity_id)
 
@@ -1420,7 +1448,16 @@ class CustomYamlTool(llm.Tool):
             had_selectors = True
 
         assistant = llm_context.assistant or "conversation"
-        if had_selectors or entity_ids:
+        # ``scene.apply`` may use ``target.exclude`` alone (entities live in
+        # ``data.entities``); don't treat exclude-only as an empty target miss.
+        exclude_only = CONF_EXCLUDE in merged_selectors and not any(
+            key in merged_selectors for key in _TARGET_KEYS
+        )
+        if entity_ids:
+            exposed = _ensure_entities_exposed(hass, entity_ids, assistant)
+        elif had_selectors and not (
+            exclude_only and domain == "scene" and service == "apply"
+        ):
             exposed = _ensure_entities_exposed(hass, entity_ids, assistant)
         else:
             # No entity targeting — still blocked for most allowlisted services
@@ -1471,7 +1508,9 @@ class CustomYamlTool(llm.Tool):
         }
         if exposed:
             call_kwargs["target"] = {ATTR_ENTITY_ID: exposed}
-        elif had_selectors:
+        elif had_selectors and not (
+            exclude_only and domain == "scene" and service == "apply"
+        ):
             raise HomeAssistantError(
                 "No entities matched the custom tool target (or none are exposed)."
             )
