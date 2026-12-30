@@ -605,6 +605,221 @@ async def test_ai_task_evaluate_invalid_json_does_not_log_model_output(
     assert SENTINEL_MODEL in _debug_text(caplog)
 
 
+async def test_document_upload_error_message_is_metadata_only(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path,
+) -> None:
+    """AI Task PDF upload failures raise metadata-only errors (#106)."""
+    import openai
+    from pathlib import Path
+
+    entity_id = _ai_task_entity_id(hass, mock_config_entry)
+    pdf_path = Path(tmp_path) / "notes.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4\n%sentinel upload")
+
+    err = openai.APIError(
+        message=f"upload boom {SENTINEL_API}",
+        request=MagicMock(),
+        body={"error": {"message": SENTINEL_API}},
+    )
+    err.status_code = 400  # type: ignore[attr-defined]
+    err.request_id = "req_upload_privacy"  # type: ignore[attr-defined]
+    mock_openai_client.files.create = AsyncMock(side_effect=err)
+
+    caplog.clear()
+    with (
+        caplog.at_level(logging.DEBUG),
+        patch(
+            "homeassistant.components.media_source.async_resolve_media",
+            return_value=MagicMock(
+                url="http://example.com/notes.pdf",
+                mime_type="application/pdf",
+                path=pdf_path,
+            ),
+        ),
+        pytest.raises(HomeAssistantError) as excinfo,
+    ):
+        await ai_task.async_generate_data(
+            hass,
+            task_name="Docs",
+            entity_id=entity_id,
+            instructions="Summarize",
+            attachments=[
+                {
+                    "media_content_id": "media-source://media/notes.pdf",
+                    "media_content_type": "application/pdf",
+                }
+            ],
+        )
+
+    message = str(excinfo.value)
+    assert "Failed to upload document" in message
+    assert "APIError" in message
+    assert "status=400" in message
+    assert "request_id=req_upload_privacy" in message
+    assert SENTINEL_API not in message
+    assert excinfo.value.__cause__ is None
+    _assert_absent_at_info_or_above(caplog, SENTINEL_API)
+    assert SENTINEL_API in _debug_text(caplog)
+
+
+async def test_ai_task_evaluate_invalid_choice_omits_model_output(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """evaluate choice validation omits model choice text (#106)."""
+    from homeassistant.components.ai_task.const import DATA_COMPONENT
+    from test_ai_task_evaluate import (
+        _ChoiceAnswer,
+        _EvaluationTask,
+        _EvaluationTaskResult,
+        _HAS_EVALUATE,
+        _HAS_EVALUATION_TYPES,
+        _NoulAnswer,
+        _REQUIRE_REAL_EVALUATION_TYPES,
+        _ScoreAnswer,
+        _evaluation_task,
+    )
+
+    if not (_REQUIRE_REAL_EVALUATION_TYPES or (_HAS_EVALUATION_TYPES and _HAS_EVALUATE)):
+        monkeypatch.setattr(ai_task, "NoulAnswer", _NoulAnswer, raising=False)
+        monkeypatch.setattr(ai_task, "ChoiceAnswer", _ChoiceAnswer, raising=False)
+        monkeypatch.setattr(ai_task, "ScoreAnswer", _ScoreAnswer, raising=False)
+        monkeypatch.setattr(
+            ai_task, "EvaluationTaskResult", _EvaluationTaskResult, raising=False
+        )
+        monkeypatch.setattr(ai_task, "EvaluationTask", _EvaluationTask, raising=False)
+        if not hasattr(ai_task.AITaskEntityFeature, "EVALUATE"):
+            monkeypatch.setattr(
+                ai_task.AITaskEntityFeature, "EVALUATE", 8, raising=False
+            )
+
+    evaluate = getattr(ai_task.AITaskEntityFeature, "EVALUATE", None)
+    if evaluate is None:
+        pytest.skip("EVALUATE not present on this HA build")
+
+    entity_id = _ai_task_entity_id(hass, mock_config_entry)
+    entity = hass.data[DATA_COMPONENT].get_entity(entity_id)
+    assert entity is not None
+    entity._attr_supported_features = (  # noqa: SLF001
+        ai_task.AITaskEntityFeature.GENERATE_DATA | evaluate
+    )
+
+    mock_openai_client.chat.completions.create = AsyncMock(
+        return_value=_completion_response(
+            '{"location":{"choice":"'
+            + SENTINEL_MODEL
+            + '","probabilities":{"door":0.8,"other":0.2}}}'
+        )
+    )
+    task = _evaluation_task(
+        name="Delivery check",
+        state="Left at the front door.",
+        questions={
+            "location": {
+                "type": "choice",
+                "instructions": "Where?",
+                "criteria": {"door": "Front door", "other": "Elsewhere"},
+            },
+        },
+    )
+
+    caplog.clear()
+    with (
+        caplog.at_level(logging.DEBUG),
+        pytest.raises(HomeAssistantError) as excinfo,
+    ):
+        await entity._async_evaluate(task)  # noqa: SLF001
+
+    message = str(excinfo.value)
+    assert "Grok evaluation choice for location" in message
+    assert "one of" in message
+    assert SENTINEL_MODEL not in message
+    assert excinfo.value.__cause__ is None
+    _assert_absent_at_info_or_above(caplog, SENTINEL_MODEL)
+    assert SENTINEL_MODEL in _debug_text(caplog)
+
+
+async def test_ai_task_evaluate_malformed_answer_omits_model_output(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """evaluate parse errors omit model values from raised messages (#106)."""
+    from homeassistant.components.ai_task.const import DATA_COMPONENT
+    from test_ai_task_evaluate import (
+        _ChoiceAnswer,
+        _EvaluationTask,
+        _EvaluationTaskResult,
+        _HAS_EVALUATE,
+        _HAS_EVALUATION_TYPES,
+        _NoulAnswer,
+        _REQUIRE_REAL_EVALUATION_TYPES,
+        _ScoreAnswer,
+        _evaluation_task,
+    )
+
+    if not (_REQUIRE_REAL_EVALUATION_TYPES or (_HAS_EVALUATION_TYPES and _HAS_EVALUATE)):
+        monkeypatch.setattr(ai_task, "NoulAnswer", _NoulAnswer, raising=False)
+        monkeypatch.setattr(ai_task, "ChoiceAnswer", _ChoiceAnswer, raising=False)
+        monkeypatch.setattr(ai_task, "ScoreAnswer", _ScoreAnswer, raising=False)
+        monkeypatch.setattr(
+            ai_task, "EvaluationTaskResult", _EvaluationTaskResult, raising=False
+        )
+        monkeypatch.setattr(ai_task, "EvaluationTask", _EvaluationTask, raising=False)
+        if not hasattr(ai_task.AITaskEntityFeature, "EVALUATE"):
+            monkeypatch.setattr(
+                ai_task.AITaskEntityFeature, "EVALUATE", 8, raising=False
+            )
+
+    evaluate = getattr(ai_task.AITaskEntityFeature, "EVALUATE", None)
+    if evaluate is None:
+        pytest.skip("EVALUATE not present on this HA build")
+
+    entity_id = _ai_task_entity_id(hass, mock_config_entry)
+    entity = hass.data[DATA_COMPONENT].get_entity(entity_id)
+    assert entity is not None
+    entity._attr_supported_features = (  # noqa: SLF001
+        ai_task.AITaskEntityFeature.GENERATE_DATA | evaluate
+    )
+
+    # Non-numeric noul embeds the sentinel in ValueError text.
+    mock_openai_client.chat.completions.create = AsyncMock(
+        return_value=_completion_response(
+            '{"delivered":{"noul":"' + SENTINEL_MODEL + '"}}'
+        )
+    )
+    task = _evaluation_task(
+        name="Delivery check",
+        state="Left at the front door.",
+        questions={
+            "delivered": {"type": "noul", "instructions": "Has it arrived?"},
+        },
+    )
+
+    caplog.clear()
+    with (
+        caplog.at_level(logging.DEBUG),
+        pytest.raises(HomeAssistantError) as excinfo,
+    ):
+        await entity._async_evaluate(task)  # noqa: SLF001
+
+    message = str(excinfo.value)
+    assert "Grok evaluation answer for delivered is malformed" in message
+    assert SENTINEL_MODEL not in message
+    assert excinfo.value.__cause__ is None
+    _assert_absent_at_info_or_above(caplog, SENTINEL_MODEL)
+    assert SENTINEL_MODEL in _debug_text(caplog)
+
+
 async def test_service_call_error_message_is_metadata_only(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
