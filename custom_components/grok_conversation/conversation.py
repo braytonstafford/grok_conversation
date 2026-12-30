@@ -468,11 +468,11 @@ class OpenAIConversationEntity(
         mode = options.get(CONF_INTERACTION_MODE, RECOMMENDED_INTERACTION_MODE)
 
         LOGGER.info(
-            "Grok handling message mode=%s device_id=%s text=%s",
+            "Grok handling message mode=%s device_id=%s",
             mode,
             user_input.device_id,
-            user_input.text,
         )
+        LOGGER.debug("Grok handling message text=%s", user_input.text)
 
         # Intelligent pipeline: HA intent first
         if mode == MODE_PIPELINE:
