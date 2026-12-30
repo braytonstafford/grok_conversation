@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import openai
+import pytest
 import voluptuous as vol
 from homeassistant.components import conversation
 from homeassistant.components.conversation.chat_log import ChatLog
@@ -731,3 +733,64 @@ async def test_control_feature_does_not_break_tool_calling(
 
     assert tool.calls == [{"action": "turn_on"}]
     assert mock_openai_client.chat.completions.create.await_count == 2
+
+
+async def test_conversation_turn_does_not_log_user_text_at_info(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_openai_client: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """INFO turn logs keep metadata only; user text stays on DEBUG (#81)."""
+    secret = "SECRET_USER_PHRASE_do_not_log_at_info"
+    device_id = "device-privacy-test"
+
+    await _reload_with_options(
+        hass,
+        mock_config_entry,
+        mock_openai_client,
+        **{CONF_INTERACTION_MODE: MODE_CHAT_ONLY},
+    )
+
+    mock_openai_client.chat.completions.create = _streaming_create_mock(
+        [_completion_response("Sure thing.")]
+    )
+
+    entity = _conversation_entity(hass, mock_config_entry)
+    chat_log = ChatLog(hass=hass, conversation_id="conv-privacy-log")
+    user_input = conversation.ConversationInput(
+        text=secret,
+        context=Context(),
+        conversation_id="conv-privacy-log",
+        device_id=device_id,
+        satellite_id=None,
+        language="en",
+        agent_id=entity.entity_id,
+    )
+
+    with caplog.at_level(
+        logging.DEBUG, logger="custom_components.grok_conversation"
+    ):
+        result = await entity._async_handle_message_inner(  # noqa: SLF001
+            user_input, chat_log
+        )
+
+    assert result is not None
+    info_text = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.INFO
+        and record.name.startswith("custom_components.grok_conversation")
+    )
+    debug_text = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.DEBUG
+        and record.name.startswith("custom_components.grok_conversation")
+    )
+
+    assert "Grok handling message" in info_text
+    assert f"mode={MODE_CHAT_ONLY}" in info_text
+    assert f"device_id={device_id}" in info_text
+    assert secret not in info_text
+    assert secret in debug_text
