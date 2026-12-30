@@ -1591,6 +1591,9 @@ def test_assist_exposure_signature_missing_helper_is_unreliable() -> None:
 def test_assist_exposure_signature_bad_shape_is_unreliable() -> None:
     """Unexpected exposure shapes must not raise; report ok=False."""
     from custom_components.grok_conversation import entity as entity_mod
+    from custom_components.grok_conversation.response_memory import (
+        stable_exposed_entities_signature,
+    )
 
     entity_mod._EXPOSURE_FP_UNAVAILABLE_LOGGED = False
 
@@ -1619,6 +1622,36 @@ def test_assist_exposure_signature_bad_shape_is_unreliable() -> None:
         )
     assert sig2 == []
     assert ok2 is False
+
+    # Mixed valid + invalid entries must fail closed (not silently skip).
+    with pytest.raises(TypeError, match="light.hall"):
+        stable_exposed_entities_signature(
+            {
+                "light.kitchen": {"names": "Kitchen", "domain": "light"},
+                "light.hall": "Hall",
+            }
+        )
+
+    entity_mod._EXPOSURE_FP_UNAVAILABLE_LOGGED = False
+
+    def _mixed(_hass, _assistant, include_state=False):
+        return {
+            "entities": {
+                "light.kitchen": {"names": "Kitchen", "domain": "light"},
+                "light.hall": "Hall",
+            },
+            "script": {},
+            "calendar": {},
+        }
+
+    with patch.object(
+        entity_mod, "_resolve_get_exposed_entities", return_value=_mixed
+    ):
+        sig3, ok3 = entity_mod._assist_exposed_entities_signature(
+            MagicMock(), "conversation"
+        )
+    assert sig3 == []
+    assert ok3 is False
 
 
 async def test_response_memory_skips_chain_when_exposure_unreliable(
