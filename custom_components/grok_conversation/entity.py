@@ -115,40 +115,82 @@ from .usage import UsageTracker
 # Max number of back and forth with the LLM to generate a response
 MAX_TOOL_ITERATIONS = 10
 
-# Assist / known read-only state-query tools. Used when ToolAnnotations are
-# absent (HA 2026.7) or the tool is not on llm_api. Explicit
-# ``annotations.read_only=False`` always wins over this list. Name matching
-# only applies to HA built-in tools / the Assist namespace — never to an
-# unannotated MCP (or other) tool that happens to reuse the same inner name.
-_READ_ONLY_TOOL_NAMES = frozenset(
+# IntentTool covers many write intents; only these query intents are
+# treated as read-only once the object is proven to be HA's IntentTool.
+_INTENT_READ_ONLY_NAMES = frozenset({"HassGetState", "GetState"})
+
+# Exact modules whose tool annotations / template flags we trust. Remote MCP
+# ``readOnlyHint`` (mapped to annotations.read_only on newer HA) is excluded.
+_TRUSTED_LOCAL_TOOL_MODULES = frozenset(
     {
-        "GetLiveContext",
-        "GetDateTime",
-        "HassGetState",
-        "GetState",
+        "homeassistant.helpers.llm",
+        "homeassistant.components.homeassistant.llm",
+        "homeassistant.components.llm.llm",
+        "custom_components.grok_conversation.custom_tools",
     }
 )
-
-# HA core classes that own the known read-only Assist names (2026.7 helpers
-# and later homeassistant/llm component splits). IntentTool covers GetState.
-_HA_BUILTIN_READ_ONLY_TOOL_CLASSES = frozenset(
-    {
-        "GetLiveContextTool",
-        "GetDateTimeTool",
-        "IntentTool",
-    }
-)
-
-# MergedAPI NamespacedTool namespaces that still mean Assist / HA builtins.
-# ``assist`` is slugify("Assist") on HA 2026.7; later cores may use domain
-# prefixes such as ``homeassistant`` / ``llm``.
-_ASSIST_TOOL_NAMESPACES = frozenset({"assist", "homeassistant", "llm"})
 
 # Fixed synthetic tool-result text for interrupted calls (#96). Never replay
 # raw exception text (or a sibling tool's error) back to the model.
 _SYNTHETIC_INTERRUPTED_TOOL_ERROR = "interrupted"
 _SYNTHETIC_INTERRUPTED_TOOL_ERROR_TEXT = (
     "This action may already have run. Do not repeat it without checking."
+)
+
+
+def _load_ha_builtin_read_only_tool_types() -> tuple[type, ...]:
+    """Import HA's real built-in read-only tool classes from exact modules.
+
+    HA 2026.7 keeps GetLiveContextTool / GetDateTimeTool / IntentTool on
+    ``homeassistant.helpers.llm``. Newer cores move context/date tools into
+    component modules while IntentTool stays on helpers.
+    """
+    found: list[type] = []
+    seen: set[type] = set()
+
+    def _add(cls: Any, expected_module: str) -> None:
+        if not isinstance(cls, type):
+            return
+        if getattr(cls, "__module__", None) != expected_module:
+            return
+        if cls in seen:
+            return
+        seen.add(cls)
+        found.append(cls)
+
+    for name in ("GetLiveContextTool", "GetDateTimeTool", "IntentTool"):
+        _add(getattr(llm, name, None), "homeassistant.helpers.llm")
+
+    try:
+        ha_llm = importlib.import_module(
+            "homeassistant.components.homeassistant.llm"
+        )
+    except ImportError:
+        ha_llm = None
+    if ha_llm is not None:
+        _add(
+            getattr(ha_llm, "GetLiveContextTool", None),
+            "homeassistant.components.homeassistant.llm",
+        )
+
+    try:
+        llm_llm = importlib.import_module("homeassistant.components.llm.llm")
+    except ImportError:
+        llm_llm = None
+    if llm_llm is not None:
+        _add(
+            getattr(llm_llm, "GetDateTimeTool", None),
+            "homeassistant.components.llm.llm",
+        )
+
+    return tuple(found)
+
+
+_HA_BUILTIN_READ_ONLY_TOOL_TYPES = _load_ha_builtin_read_only_tool_types()
+
+# Back-compat alias used by older unit tests / imports.
+_READ_ONLY_TOOL_NAMES = _INTENT_READ_ONLY_NAMES | frozenset(
+    {"GetLiveContext", "GetDateTime"}
 )
 
 
@@ -177,49 +219,32 @@ def _unwrap_llm_tool(tool: Any) -> Any:
     return current
 
 
-def _namespaced_tool_namespace(tool: Any) -> str | None:
-    """Return the outermost NamespacedTool.namespace, if any."""
-    seen: set[int] = set()
-    current = tool
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        if _is_namespaced_tool(current):
-            namespace = getattr(current, "namespace", None)
-            if isinstance(namespace, str) and namespace:
-                return namespace
-            current = getattr(current, "tool", None)
-            continue
-        break
-    return None
+def _tool_origin_module(tool: Any) -> str:
+    """Return the defining module of ``tool``'s concrete class."""
+    return getattr(type(tool), "__module__", "") or ""
 
 
-def _tool_allows_name_based_read_only(tool: Any, unwrapped: Any) -> bool:
-    """True when the known-name heuristic is safe for this tool object.
+def _annotations_are_locally_trusted(unwrapped: Any) -> bool:
+    """True when annotations come from HA core or this integration — not MCP."""
+    return _tool_origin_module(unwrapped) in _TRUSTED_LOCAL_TOOL_MODULES
 
-    Unannotated MCP (or other non-Assist) tools wrapped as NamespacedTool
-    may reuse an Assist inner name such as ``GetLiveContext``. Those must
-    not inherit Assist read-only status (#96 AC-2).
+
+def _is_proven_ha_builtin_read_only(unwrapped: Any) -> bool:
+    """True only for isinstance against HA's own built-in read-only tools.
+
+    Never trusts tool names or NamespacedTool namespaces — an MCP write named
+    ``GetLiveContext`` (bare or wrapped, including colliding Assist / LLM
+    namespaces) must stay state-changing (#96 MF1/MF2).
     """
-    cls_name = type(unwrapped).__name__
-    if cls_name in _HA_BUILTIN_READ_ONLY_TOOL_CLASSES:
+    for cls in _HA_BUILTIN_READ_ONLY_TOOL_TYPES:
+        if not isinstance(unwrapped, cls):
+            continue
+        # IntentTool also backs write intents (HassTurnOn, …).
+        if cls.__name__ == "IntentTool":
+            name = getattr(unwrapped, "name", None) or ""
+            return name in _INTENT_READ_ONLY_NAMES
         return True
-
-    module = getattr(type(unwrapped), "__module__", "") or ""
-    if module == "homeassistant.helpers.llm" or module.startswith(
-        (
-            "homeassistant.components.homeassistant",
-            "homeassistant.components.llm",
-        )
-    ):
-        return True
-
-    namespace = _namespaced_tool_namespace(tool)
-    if namespace is not None:
-        return namespace in _ASSIST_TOOL_NAMESPACES
-
-    # Bare (non-namespaced) tools keep the Assist name heuristic for
-    # single-API Assist and unit tests.
-    return True
+    return False
 
 
 def _chat_log_has_datetime_tool(chat_log: conversation.ChatLog) -> bool:
@@ -376,34 +401,36 @@ def _responses_memory_fingerprint_from_options(
 
 
 def _tool_is_read_only(tool: Any) -> bool:
-    """Return True when a tool is known not to change device state.
+    """Return True when a tool is proven not to change device state.
 
-    Read-only status comes only from an explicit ``annotations.read_only``,
-    a template custom tool, or an *exact* known Assist name on an HA
-    built-in / Assist-namespaced tool. Prefixed names such as
-    ``mcp__GetLiveContext`` and unannotated NamespacedTool wrappers from
-    non-Assist APIs are state-changing (#96 AC-2).
+    Proven read-only sources (#96):
+    * ``annotations.read_only=False`` always wins (explicit write).
+    * ``annotations.read_only=True`` only when the unwrapped tool is defined
+      by HA core or this integration — never remote MCP ``readOnlyHint``.
+    * Custom YAML template tools (``is_template_action``).
+    * ``isinstance`` against HA's own GetLiveContextTool / GetDateTimeTool /
+      read-only IntentTool classes imported from their exact modules.
+
+    Anything else — including bare or namespaced MCP tools whose name is
+    ``GetLiveContext``, or MCP servers titled Assist/HomeAssistant/LLM — is
+    state-changing.
     """
-    original = tool
     unwrapped = _unwrap_llm_tool(tool)
-    # Prefer the wrapper's copied annotations (newer HA) then the inner tool
+    # Prefer wrapper annotations (newer HA copies them) then the inner tool
     # (HA 2026.7 NamespacedTool does not copy annotations).
-    for candidate in (original, unwrapped):
+    for candidate in (tool, unwrapped):
         annotations = getattr(candidate, "annotations", None)
         if annotations is None:
             continue
         read_only = getattr(annotations, "read_only", None)
-        if read_only is True:
-            return True
         if read_only is False:
-            # Explicit write annotation overrides the known-name heuristic.
             return False
+        if read_only is True and _annotations_are_locally_trusted(unwrapped):
+            return True
+        # Untrusted read_only=True (e.g. MCP readOnlyHint): ignore and continue.
     if getattr(unwrapped, "is_template_action", False):
         return True
-    if not _tool_allows_name_based_read_only(original, unwrapped):
-        return False
-    name = getattr(unwrapped, "name", None) or ""
-    return name in _READ_ONLY_TOOL_NAMES
+    return _is_proven_ha_builtin_read_only(unwrapped)
 
 
 def _tool_name_is_state_changing(
@@ -415,8 +442,8 @@ def _tool_name_is_state_changing(
     tool = tools_by_name.get(tool_name)
     if tool is not None:
         return not _tool_is_read_only(tool)
-    # Unknown / MCP-prefixed names are state-changing. Do not strip ``__``.
-    return tool_name not in _READ_ONLY_TOOL_NAMES
+    # Unknown names cannot be proven as HA built-ins — treat as writes.
+    return True
 
 
 def _chat_log_tools_by_name(chat_log: conversation.ChatLog) -> dict[str, Any]:
